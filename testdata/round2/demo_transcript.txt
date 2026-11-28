@@ -1,0 +1,87 @@
+===== DEMO unresolved source-change review export =====
+Unresolved source-change review
+These items are not approvable factual revisions.
+Turn one into supported structured facts before anyone approves a change.
+Do not treat this list as a workbook Decision sheet.
+
+Review id: unres-river-official-d17f4afc9a29
+Kind: pending_update
+Source: river-official
+Program: fixture-river-lab-internship
+Offering: fixture-river-2026
+Official URL: https://example.test/river-lab
+Snapshot: snap-river-official-ok-200-51282f877fa1
+Detected: 2026-04-01T00:00:00Z
+Times seen: 1
+Why it is unresolved: reviewable text includes a passage the extractor cannot classify: Students must submit two teacher recommendations.
+Excerpt: Students must submit two teacher recommendations.
+Status: open. Approving this item does nothing; it is not a candidate revision.
+
+===== DEMO monitor approved new-cycle offering, then stage a material change =====
+new offering: fixture-harbor-museum-docent--2026-2027
+subsequent check of the same announcement: unchanged
+later classification: material_change
+candidate: cand-fixture-harbor-museum-docent--2026-2027-v2-206d818c32
+candidate offering: fixture-harbor-museum-docent--2026-2027
+candidate source offering: fixture-harbor-museum-docent--2026-2027
+proposed deadline: 2026-09-01
+historical offering left at 2025-2026: fixture-harbor-2025-26
+
+===== DEMO contradicted candidate cannot be approved =====
+approved deadline: April 1, 2026
+source changed to: April 15, 2026
+candidate: cand-fixture-river-2026-v2-20793f0d41
+source restored to: April 1, 2026
+uploaded earlier workbook: stale (candidate is contradicted, not outstanding)
+approved deadline after upload: 2026-04-01
+stored proposal still says: 2026-04-15
+
+===== DEMO approved 2026-2027 offering -> deadline change -> material candidate =====
+approved offering: fixture-river-2026
+approved revision before: rev-fixture-river-2026-v1-approved version 1
+approved deadline before: 2026-03-15
+approved fingerprint before: b46e06012929bd99ebd060428bc2ac8b9ae5b43850768c0f784aeb1d6994191a
+directory membership before: 2026-2027
+classification: material_change
+snapshot: snap-river-official-ok-200-5b18207aa247
+official url: https://example.test/river-lab
+source id: river-official
+detected at: 2026-03-20T00:00:00Z
+candidate: cand-fixture-river-2026-v2-cb3552c42f status=pending queued=True
+excerpt: Applications due April 1, 2026
+field app.deadlines: prior '2026-03-15' proposed '2026-04-01'
+proposed deadline on the candidate revision: 2026-04-01
+approved revision after staging: rev-fixture-river-2026-v1-approved
+approved deadline after staging: 2026-03-15
+approved fingerprint after staging: b46e06012929bd99ebd060428bc2ac8b9ae5b43850768c0f784aeb1d6994191a
+approved revision unchanged: True
+membership unchanged: True
+
+===== DEMO historical source -> explicit new cycle -> workbook -> approval =====
+historical offering: fixture-harbor-2025-26
+historical revision before: rev-fixture-harbor-2025-26-v1-approved
+historical cycle before: 2025-2026 school year
+historical directory member before: False
+classification: next_cycle
+snapshot: snap-harbor-official-ok-200-8f21286cb656
+requested url: https://example.test/harbor
+final url: https://example.test/harbor
+candidate: cand-fixture-harbor-museum-docent--2026-2027-v1-6f6c4cd3c0
+new offering id: fixture-harbor-museum-docent--2026-2027
+excerpt: Announcing the 2026-2027 school year teen docent program. | Applications due August 1, 2026.
+proposed cycle: 2026-2027 school year
+proposed deadline: 2026-08-01
+proposed grades: None
+proposed pay: None
+proposed schedule: None
+workbook why_review: A new cycle was announced. The previous cycle must stay intact.
+workbook excerpts: Announcing the 2026-2027 school year teen docent program.
+Applications due August 1, 2026.
+tampered fingerprint import: stale (candidate fingerprint does not match the current proposed revision)
+real workbook approval: accepted (approved exact stored revision)
+approved fingerprint: 6f6c4cd3c0c02780ece26eda6a9cfec7b00e68cc82a566e46b332dee6e585924
+historical revision after approval: rev-fixture-harbor-2025-26-v1-approved
+historical cycle after approval: 2025-2026 school year
+new approved offering: fixture-harbor-museum-docent--2026-2027
+new approved cycle: 2026-2027 school year
+new approved deadline: 2026-08-01

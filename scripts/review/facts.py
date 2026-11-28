@@ -80,6 +80,8 @@ def format_material_facts(program, offering):
         f"schedule: {json.dumps(offering.get('sched'), ensure_ascii=False, sort_keys=True)}",
         f"application: {json.dumps(offering.get('app'), ensure_ascii=False, sort_keys=True)}",
         f"grades: {json.dumps(offering.get('grades'), ensure_ascii=False, sort_keys=True)}",
+        f"mode: {offering.get('mode')}",
+        f"location: {json.dumps(offering.get('loc'), ensure_ascii=False, sort_keys=True)}",
         f"reported_lifecycle: {offering.get('reported_lifecycle')}",
         f"official_url: {program.get('program_url')}",
     ]
