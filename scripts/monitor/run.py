@@ -84,10 +84,50 @@ def _supersede(store, *, target_oid, source_oid, source_id, classification, fing
     return superseded
 
 
-def _contradict_restored(store, source_id, offering_id, approved_fingerprint, now):
-    """The same source again matches the approved revision, so its open proposal is stale."""
+def _changed_fields(candidate):
+    fields = []
+    for row in (candidate.get("monitor_evidence") or {}).get("affected_fields") or []:
+        field = row.get("field")
+        if field and field not in fields:
+            fields.append(field)
+    return fields
+
+
+def _explicitly_restates_approved(extracted, offering, fields):
+    """True only when every changed field is stated again as the approved value.
+
+    Silence is not a contradiction. A page that omits the proposed fact does
+    not restore the approved value.
+    """
+    from .propose import approved_deadline, approved_grades, approved_pay
+    if not extracted or not offering or not fields:
+        return False
+    for field in fields:
+        if field == "app.deadlines":
+            if not extracted.deadline or extracted.deadline != approved_deadline(offering):
+                return False
+        elif field == "comp":
+            pay_min, pay_status = approved_pay(offering)
+            if extracted.pay_min is not None:
+                if pay_min is None or abs(float(pay_min) - float(extracted.pay_min)) > 0.001:
+                    return False
+            elif extracted.pay_unpaid:
+                if pay_status != "none":
+                    return False
+            else:
+                return False
+        elif field == "grades":
+            if not extracted.grades or extracted.grades != approved_grades(offering):
+                return False
+        else:
+            return False
+    return True
+
+
+def _contradict_restored(store, source_id, offering_id, approved_offering, extracted, now, source_authority):
+    """Block approval only when this same first-party source explicitly restores the approved fact."""
     contradicted = []
-    if not approved_fingerprint:
+    if source_authority != "first_party":
         return contradicted
     for cand in store.get("candidates", {}).values():
         if cand.get("status") not in ("pending", "held"):
@@ -96,7 +136,7 @@ def _contradict_restored(store, source_id, offering_id, approved_fingerprint, no
             continue
         if cand.get("offering_id") != offering_id and cand.get("source_offering_id") != offering_id:
             continue
-        if cand.get("material_facts_fingerprint") == approved_fingerprint:
+        if not _explicitly_restates_approved(extracted, approved_offering, _changed_fields(cand)):
             continue
         cand["status"] = "contradicted"
         cand["contradicted_at"] = now
@@ -374,16 +414,17 @@ def _check_one(store, source, fetcher, snapshots, now):
     target_oid = proposed_oid or source["offering_id"]
     if classification == "material_change" and proposed_program is not None:
         fingerprint = material_fingerprint(proposed_program, proposed_offering)
+        target_oid = comparison_oid
     elif classification == "next_cycle" and proposed_program is not None:
         fingerprint = material_fingerprint(proposed_program, proposed_offering)
         target_oid = proposed_oid
-    elif classification == "first_party_cancellation" and approved_program is not None:
-        preview = deepcopy(approved_offering)
+    elif classification == "first_party_cancellation" and comparison_program is not None and comparison_offering is not None:
+        preview = deepcopy(comparison_offering)
         preview["reported_lifecycle"] = "cancelled"
-        proposed_program = deepcopy(approved_program)
+        proposed_program = deepcopy(comparison_program)
         proposed_offering = preview
         fingerprint = material_fingerprint(proposed_program, proposed_offering)
-        target_oid = source["offering_id"]
+        target_oid = comparison_oid
 
     if fingerprint and classification in ("material_change", "next_cycle", "first_party_cancellation"):
         conflicts = _other_source_conflicts(store, target_oid, source["source_id"], fingerprint)
@@ -404,7 +445,7 @@ def _check_one(store, source, fetcher, snapshots, now):
     links = []
     if fetched.get("final_url") and not detail["unexpected_redirect"] and fetched.get("kind") == "ok":
         links = [fetched["final_url"]]
-    staged_offering_id = comparison_oid if classification == "material_change" else source["offering_id"]
+    staged_offering_id = comparison_oid if classification in ("material_change", "first_party_cancellation") else source["offering_id"]
     observation = {
         "observation_id": observation_id,
         "program_id": source["program_id"],
@@ -438,10 +479,11 @@ def _check_one(store, source, fetcher, snapshots, now):
 
     evidence = None
     if staged.get("candidate_id"):
+        baseline_offering = comparison_offering if classification in ("material_change", "first_party_cancellation") else approved_offering
         evidence = _evidence(
             source, final_url=links[0] if links else fetched.get("final_url") or source.get("url"),
             snapshot_id=snap_id, now=now, classification=classification, excerpts=observation["excerpts"],
-            changes=changes, extracted=extracted, approved_offering=approved_offering,
+            changes=changes, extracted=extracted, approved_offering=baseline_offering,
             proposed_offering=proposed_offering,
         )
         _attach_evidence(store, staged["candidate_id"], evidence, now)
@@ -483,13 +525,30 @@ def _check_one(store, source, fetcher, snapshots, now):
         })
         detail["unresolved_review_id"] = item["review_id"]
         detail["unresolved_created"] = created
+    elif classification in ("material_change", "next_cycle", "first_party_cancellation") and reviewable:
+        from .propose import residual_unexplained
+        leftover = residual_unexplained(reviewable, (comparison_program or approved_program or {}).get("name") or "")
+        if leftover:
+            item, created = upsert_unresolved(store, {
+                "review_id": f"unres-{source['source_id']}-{(norm_sha or 'none')[:12]}",
+                "kind": "pending_update",
+                "source_id": source["source_id"],
+                "program_id": source["program_id"],
+                "offering_id": staged_offering_id,
+                "official_url": detail["final_url"] or source.get("url"),
+                "snapshot_id": snap_id,
+                "detected_at": now,
+                "note": "A supported fact was staged, but this passage was not interpreted: " + leftover[0],
+                "excerpt": leftover[0],
+                "normalized_sha256": norm_sha,
+            })
+            detail["unresolved_review_id"] = item["review_id"]
+            detail["unresolved_created"] = created
     elif classification in ("unchanged", "formatting_only") and fetched.get("kind") == "ok":
         resolve_unresolved(store, source["source_id"], "pending_update", now)
-        approved_fp = None
-        if comparison_program is not None and comparison_offering is not None:
-            approved_fp = material_fingerprint(comparison_program, comparison_offering)
         detail["contradicted_candidate_ids"] = _contradict_restored(
-            store, source["source_id"], comparison_oid, approved_fp, now,
+            store, source["source_id"], comparison_oid, comparison_offering, extracted, now,
+            source.get("source_authority") or "unknown",
         )
     if detail.get("conflict_with"):
         upsert_unresolved(store, {

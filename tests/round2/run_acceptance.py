@@ -231,6 +231,9 @@ class Runner:
                 self.r2_35_cross_source_conflict,
                 self.r2_36_missing_authority,
                 self.r2_37_dry_run_seed,
+                self.r2_38_cancellation_targets_new_offering,
+                self.r2_39_mixed_recognized_and_unrecognized,
+                self.r2_40_omission_does_not_contradict,
                 self.r2_04_fetch_failure,
                 self.r2_05_missing_page,
                 self.r2_06_historical_unchanged,
@@ -1232,6 +1235,73 @@ class Runner:
             "Dry-run with --seed-fixtures does not write a review store or monitor files",
             proc.returncode == 0 and not written and "classification: unchanged" in proc.stdout,
             f"code={proc.returncode} files={written} err={proc.stderr[-300:]}",
+        )
+
+    def r2_38_cancellation_targets_new_offering(self):
+        """A later cancellation is staged against the approved new cycle, not the historical offering."""
+        store, new_oid, historical = self._approve_harbor_cycle("r2-38")
+        snaps, _path = snap(self.tmp, "r2-38b")
+        page = plus_paragraph(
+            html("harbor_2627.html"),
+            "The Harbor Museum Teen Docents program has been cancelled.",
+        )
+        report, _fetcher = run(store, HARBOR, {HARBOR_URL: {"status": 200, "body": page, "content_type": "text/html"}}, snaps, "2026-05-01T00:00:00Z")
+        cand = store["candidates"].get(one(report)["candidate_id"] or "")
+        proposed = (revision_record(store, (cand or {}).get("proposed_revision_id")) or {}).get("record", {}).get("offering") or {}
+        evidence = (one(report).get("evidence") or {}).get("affected_fields") or []
+        problems = []
+        if one(report)["classification"] != "first_party_cancellation" or not cand:
+            problems.append(one(report)["classification"])
+        elif cand.get("offering_id") != new_oid:
+            problems.append(f"staged on {cand.get('offering_id')}")
+        if proposed.get("reported_lifecycle") != "cancelled":
+            problems.append("proposal did not cancel the new offering")
+        if approved_facts(store, HARBOR_OID_2526)[1].get("reported_lifecycle") == "cancelled":
+            problems.append("historical offering was cancelled")
+        if revision_record(store, store["approved"][HARBOR_OID_2526]["revision_id"]) != historical:
+            problems.append("historical revision changed")
+        prior = next((row.get("prior_approved_value") for row in evidence if row.get("field") == "reported_lifecycle"), "missing")
+        if prior == "cancelled":
+            problems.append("baseline already cancelled")
+        self.check("R2-38", "Cancellation after approval targets the new offering", not problems, "; ".join(problems))
+
+    def r2_39_mixed_recognized_and_unrecognized(self):
+        """A deadline candidate does not hide an unrecognized requirement."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-39")
+        page = plus_paragraph(html("river_deadline.html"), "Students must submit two teacher recommendations.")
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-05-02T00:00:00Z")
+        export = render_unresolved_export(store)
+        problems = []
+        if one(report)["classification"] != "material_change" or not one(report)["candidate_id"]:
+            problems.append(one(report)["classification"])
+        if "teacher recommendations" not in export:
+            problems.append("unrecognized requirement left the unresolved review")
+        if "not approvable" not in export:
+            problems.append("unresolved row looks approvable")
+        self.check("R2-39", "A deadline candidate keeps the unrecognized requirement visible", not problems, "; ".join(problems))
+
+    def r2_40_omission_does_not_contradict(self):
+        """Omitting a fact, or a non-first-party source, does not invalidate a candidate."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-40")
+        replace_deadline(store, RIVER_OID, "2026-04-01", "April 1, 2026")
+        april15 = html("river_baseline.html").replace("Applications due March 15, 2026", "Applications due April 15, 2026")
+        first, _fetcher = run(store, RIVER, river_html(april15), snaps, "2026-05-03T00:00:00Z")
+        cand = store["candidates"][one(first)["candidate_id"]]
+        omitted = html("river_baseline.html").replace("<p>Applications due March 15, 2026</p>", "")
+        run(store, RIVER, river_html(omitted), snaps, "2026-05-04T00:00:00Z")
+        if cand["status"] != "pending":
+            self.check("R2-40", "Omission and unknown authority do not contradict a candidate", False, f"omission set {cand['status']}")
+            return
+        other = source_with(RIVER, source_id="river-unknown-copy", source_authority="unknown", url="https://example.test/river-lab/other")
+        restore = html("river_baseline.html").replace("Applications due March 15, 2026", "Applications due April 1, 2026")
+        run(store, other, {"https://example.test/river-lab/other": {"status": 200, "body": restore, "content_type": "text/html"}}, snaps, "2026-05-05T00:00:00Z")
+        self.check(
+            "R2-40",
+            "Omission and unknown authority do not contradict a candidate",
+            store["candidates"][cand["candidate_id"]]["status"] == "pending",
+            store["candidates"][cand["candidate_id"]]["status"],
         )
 
     def _save_offering(self, store, oid, program, offering):

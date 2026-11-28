@@ -103,7 +103,9 @@ A candidate created this way is reviewed with the existing Round 1 tool (`export
 
 A raw hash change whose normalized text is identical is formatting only. Any other reviewable passage that the extractor cannot tie to one supported fact becomes an unresolved source-change review. The operator report and `unresolved-review.txt` in the state directory list those items in plain text. They are not workbook rows and they cannot be approved. The same passage on a later check updates the same review item instead of opening another one.
 
-A factual candidate is opened only when the monitor can show the field, the previous approved value, the proposed value, the official URL, the snapshot, and the sentence that supports the new value. A proposed revision keeps every other approved component of that field. If the page does not say which deadline, location, wage, or fee component changed, the result is an unresolved review rather than a simplified replacement.
+A factual candidate is opened only when the monitor can show the field, the previous approved value, the proposed value, the official URL, the snapshot, and the sentence that supports the new value. A proposed revision keeps every other approved component of that field. If the page does not say which deadline, location, wage, or fee component changed, the result is an unresolved review rather than a simplified replacement. A supported fact and an unread paragraph on the same page both stay visible: the fact can become a candidate, and the unread paragraph stays on the unresolved list.
+
+After a new cycle is approved, a later deadline change or a later first-party cancellation is compared with that new offering. The historical offering is left as it was. A later page that simply stops mentioning a proposed fact does not cancel the open candidate. Only the same first-party source, explicitly stating the approved value again, does that. A source with unknown or non-first-party authority cannot do it.
 
 ## Extraction limitations
 

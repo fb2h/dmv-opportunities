@@ -1,5 +1,5 @@
 {
-  "passed": 39,
+  "passed": 42,
   "failed": 0,
   "results": [
     {
@@ -119,6 +119,24 @@
     {
       "id": "R2-37",
       "title": "Dry-run with --seed-fixtures does not write a review store or monitor files",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-38",
+      "title": "Cancellation after approval targets the new offering",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-39",
+      "title": "A deadline candidate keeps the unrecognized requirement visible",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-40",
+      "title": "Omission and unknown authority do not contradict a candidate",
       "ok": true,
       "detail": ""
     },
