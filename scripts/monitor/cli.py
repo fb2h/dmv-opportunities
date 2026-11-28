@@ -25,7 +25,7 @@ def _print(payload):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="Known-source monitor (Round 2). Does not publish.")
+    parser = argparse.ArgumentParser(description="Known-source monitor. Fetches, diffs normalized text, and queues a review. Does not extract facts or publish.")
     parser.add_argument("--workspace", required=True, help="Isolated Round 1 review workspace. Never the production checkout.")
     parser.add_argument("--state-root", required=True, help="Directory for check history. Not inside the repository.")
     parser.add_argument("--snapshot-root", help="Directory for snapshots. Defaults to STATE_ROOT/snapshots.")

@@ -1,4 +1,4 @@
-"""Operator report for one monitor run. Not a public page."""
+"""Not used by the monitor. The operator report is built in run.py."""
 from __future__ import annotations
 
 COUNT_KEYS = (

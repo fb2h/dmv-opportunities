@@ -1,4 +1,6 @@
-"""Turn explicit extracted statements into a proposed revision, or into no proposal.
+"""Experimental. The monitor does not call this module.
+
+Turn explicit extracted statements into a proposed revision, or into no proposal.
 
 Same-cycle updates copy the approved offering and change only the fields the
 current source stated differently. A new cycle gets a new offering that

@@ -22,6 +22,12 @@ from .store import (
     utcnow,
     validate_store,
 )
+from .source_review import (
+    SOURCE_HEADERS,
+    apply_source_rows,
+    mark_source_review_approved,
+    source_rows,
+)
 from .xlsxutil import read_xlsx, write_xlsx
 
 HEADERS = [
@@ -115,8 +121,14 @@ def export_workbook(store, path=None):
         ["Do not edit facts, IDs, or fingerprints. Edited fact cells are ignored."],
         ["Each row is one candidate offering revision. The importer never replaces the master with this file."],
         ["Private review notes stay on this machine and are not written to git."],
+        ["Source changes sheet: choose one Action and fill only the facts you can support."],
+        ["Actions: No material change; Update existing opportunity; Add new annual cycle or opportunity; Hold; Report or replace unusable source."],
+        ["An update creates a candidate. It is not approved until the Review sheet says Approve."],
     ]
-    data = write_xlsx([("Review", rows), ("Instructions", instructions)], path=path)
+    source = [SOURCE_HEADERS]
+    for rec in source_rows(store):
+        source.append([rec.get(header, "") for header in SOURCE_HEADERS])
+    data = write_xlsx([("Review", rows), ("Source changes", source), ("Instructions", instructions)], path=path)
     return data, len(rows) - 1
 
 
@@ -133,9 +145,9 @@ def import_workbook(store, data, notes=None, now=None, assign_directory_year=Tru
     notes = notes or {"by_candidate_id": {}}
     sheets = read_xlsx(data)
     records = sheets.get("Review") or []
-    results = []
     seen = {}
     working = store
+    results = apply_source_rows(working, sheets.get("Source changes") or [], now)
 
     for idx, rec in enumerate(records, start=2):
         cid = (rec.get("candidate_id") or "").strip()
@@ -266,6 +278,7 @@ def _apply_row(store, rec, row_number, now, assign_directory_year):
         cand["status"] = "approved"
         cand["decided_at"] = now
         cand["approved_revision_id"] = approved_rev["revision_id"]
+        mark_source_review_approved(store, cid, now)
         return {
             **base,
             "status": "accepted",
@@ -285,6 +298,29 @@ def rewrite_review_rows(records):
     for rec in records:
         rows.append([rec.get(h, "") for h in HEADERS])
     return write_xlsx([("Review", rows), ("Instructions", [["Review instructions"]])] )
+
+
+def set_source_fields(data, updates):
+    """Fill Action and fact cells on the Source changes sheet. Used by tests and the demo."""
+    sheets = read_xlsx(data)
+    review = sheets.get("Review") or []
+    source = sheets.get("Source changes") or []
+    for rec in source:
+        review_id = (rec.get("review_id") or "").strip()
+        if review_id in updates:
+            rec.update(updates[review_id])
+    review_rows = [HEADERS] + [[rec.get(header, "") for header in HEADERS] for rec in review]
+    source_rows_out = [SOURCE_HEADERS] + [[rec.get(header, "") for header in SOURCE_HEADERS] for rec in source]
+    instructions = [
+        ["Review instructions"],
+        ["Source changes: fill Action and only the facts the source supports."],
+        ["Review: Approve, Reject, or Hold. An empty Decision is not approval."],
+    ]
+    return write_xlsx([
+        ("Review", review_rows),
+        ("Source changes", source_rows_out),
+        ("Instructions", instructions),
+    ])
 
 
 def set_decisions(data, decisions):

@@ -1,4 +1,6 @@
-"""Conservative reading of reviewable source text.
+"""Experimental reader. The monitor does not call this module.
+
+Conservative reading of reviewable source text.
 
 Only explicit statements become structured facts. A copyright year, an
 update timestamp, a URL, or a habit of recurring each year is not a new

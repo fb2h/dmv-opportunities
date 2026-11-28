@@ -1,259 +1,72 @@
 {
-  "passed": 42,
+  "passed": 11,
   "failed": 0,
   "results": [
     {
-      "id": "R2-01",
-      "title": "Unchanged source twice: successful checks, no candidate",
+      "id": "MVP-01",
+      "title": "An unchanged webpage generates no new review work",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-02",
-      "title": "Whitespace / HTML formatting change does not create a material candidate",
+      "id": "MVP-02",
+      "title": "A changed webpage shows the added and removed text",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-03",
-      "title": "Footer noise is formatting-only; an unrelated paragraph is an unresolved review, not a fact",
+      "id": "MVP-03",
+      "title": "Repeating the same page does not create a second review item",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-21",
-      "title": "Meaningful unrecognized text is an unresolved review, not a harmless change",
+      "id": "MVP-04",
+      "title": "Ryan can resolve a harmless change without touching approved facts",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-22",
-      "title": "Fixed deadline replaced by rolling admissions stays an unresolved review",
+      "id": "MVP-05",
+      "title": "Ryan can enter a factual update and approve that exact revision",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-23",
-      "title": "Repeating the same unresolved change does not duplicate review work",
+      "id": "MVP-06",
+      "title": "A new annual cycle does not overwrite the historical offering",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-24",
-      "title": "Equivalent annual-cycle labels are the same cycle",
+      "id": "MVP-07",
+      "title": "PDFs and fetch failures do not change approved facts or duplicate rows",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-25",
-      "title": "Historical and unannounced future mentions do not create offerings",
+      "id": "MVP-08",
+      "title": "The approval sheet shows mode, location, dates, grades, pay, and fee",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-26",
-      "title": "Two sources share one new offering; distinct same-year offerings stay distinct",
+      "id": "MVP-09",
+      "title": "An approved offering stays in the test catalog after its end date",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-27",
-      "title": "A later check recognizes the approved new-cycle offering",
+      "id": "MVP-10",
+      "title": "A stale fingerprint is rejected and a repeated approval does not apply twice",
       "ok": true,
       "detail": ""
     },
     {
-      "id": "R2-28",
-      "title": "Material change after approval targets the new offering's approved revision",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-29",
-      "title": "A final-deadline change preserves the other deadline",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-30",
-      "title": "A location change preserves unrelated location fields",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-31",
-      "title": "Pay and fee changes preserve fields the page did not state",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-32",
-      "title": "New-cycle facts have their own excerpts and no inferred qualifiers",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-33",
-      "title": "Unrelated and negated statements do not change this offering",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-34",
-      "title": "A candidate contradicted by a restored value cannot be approved",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-35",
-      "title": "Cross-source conflicts stay reviewable and are not invalidated by order",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-36",
-      "title": "Unknown source authority does not default to first-party or stage a fact",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-37",
-      "title": "Dry-run with --seed-fixtures does not write a review store or monitor files",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-38",
-      "title": "Cancellation after approval targets the new offering",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-39",
-      "title": "A deadline candidate keeps the unrecognized requirement visible",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-40",
-      "title": "Omission and unknown authority do not contradict a candidate",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-04",
-      "title": "Fetch failure is observation only; approved facts and membership stay",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-05",
-      "title": "404 / 410 is observation only; no inferred cancellation",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-06",
-      "title": "Unchanged 2025-2026 source does not create a 2026-2027 candidate",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-07",
-      "title": "Explicit 2026-2027 announcement is a separate candidate; historical offering stays",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-08",
-      "title": "New cycle does not silently copy old cycle facts",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-09",
-      "title": "Deadline change creates a material candidate; approved revision stays intact",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-10",
-      "title": "Grade change creates an evidenced candidate and does not overwrite",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-11",
-      "title": "Pay change creates an evidenced candidate and does not overwrite",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-12",
-      "title": "Evidenced first-party cancellation creates a candidate; human approval is still required",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-13",
-      "title": "Cancellation without required evidence is observation only",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-14",
-      "title": "Repeating the same material change does not create a duplicate candidate",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-15",
-      "title": "Newer change preserves the old candidate and a stale approval does not apply",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-16",
-      "title": "Same-host redirect records both URLs and no unsupported fact change",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-17",
-      "title": "Unexpected redirect is reviewable and the destination is not trusted",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-18",
-      "title": "First monitor run still detects an explicit new cycle",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-19",
-      "title": "Raw hash change without a structured fact change creates no factual candidate",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-20",
-      "title": "Monitor candidate exports to the Round 1 workbook and obeys fingerprint protection",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-POLICY",
-      "title": "Dry run, CLI fixture mode, retries, and robots stay non-destructive",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "id": "R2-FREEZE",
-      "title": "Catalog, programs, contract 2.4.2, and schedules are unchanged",
+      "id": "MVP-FREEZE",
+      "title": "Catalog, contract 2.4.2, and schedules are unchanged",
       "ok": true,
       "detail": ""
     }
-  ],
-  "catalog_sha256": "ac94514accac4774bf33f109d8e8a80da52f512e78284d626e6591835247f1cb"
+  ]
 }
