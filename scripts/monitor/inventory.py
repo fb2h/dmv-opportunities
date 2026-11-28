@@ -24,7 +24,7 @@ def validate_source(raw):
         "program_id": str(raw["program_id"]).strip(),
         "offering_id": str(raw["offering_id"]).strip(),
         "url": str(raw["url"]).strip(),
-        "source_authority": raw.get("source_authority") or "first_party",
+        "source_authority": str(raw.get("source_authority")).strip() if str(raw.get("source_authority") or "").strip() else "unknown",
         "title": raw.get("title") or "",
         "allowed_hosts": list(raw.get("allowed_hosts") or []),
     }

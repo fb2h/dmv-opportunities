@@ -19,6 +19,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from monitor.fetch import FixtureFetcher, USER_AGENT, retryable, robots_disallows
 from monitor.propose import unstated_cycle_fields
+from monitor.propose import cycle_key, different_cycle
+from monitor.report import render_unresolved_export
 from monitor.run import run_monitor
 from monitor.safety import SafetyError, assert_isolated_workspace, assert_output_outside_repo
 from monitor.snapshots import SnapshotStore
@@ -29,7 +31,8 @@ from review.fixtures import (
     RIVER_PID,
     seed_store,
 )
-from review.store import approved_facts, load_store
+from review.facts import material_fingerprint
+from review.store import add_revision, approved_facts, load_store, set_approved
 from review.workbook import export_workbook, import_workbook, rewrite_review_rows, set_decisions
 from review.xlsxutil import read_xlsx
 
@@ -74,6 +77,39 @@ def tree_sha(path):
 
 def html(name):
     return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def river_html(body_html):
+    return {
+        RIVER_URL: {
+            "status": 200,
+            "body": body_html,
+            "content_type": "text/html; charset=utf-8",
+            "etag": "case",
+            "last_modified": "Wed, 15 Jan 2026 12:00:00 GMT",
+        }
+    }
+
+
+def plus_paragraph(document, paragraph):
+    return document.replace("</main>", f"    <p>{paragraph}</p>\n  </main>", 1)
+
+
+def replace_deadline(store, oid, iso, raw):
+    program, offering = approved_facts(store, oid)
+    program = deepcopy(program)
+    offering = deepcopy(offering)
+    year, month, day = [int(part) for part in iso.split("-")]
+    item = offering["app"]["deadlines"][0]
+    item.update({"date": iso, "year": year, "month": month, "day": day, "raw": raw})
+    rev_id = store["approved"][oid]["revision_id"]
+    for rev in store["revisions"]:
+        if rev["revision_id"] == rev_id:
+            rev["record"]["offering"] = offering
+            rev["record"]["program"] = program
+    store["offerings"][oid] = {**offering, "program_id": program["pid"]}
+    store["approved"][oid]["facts_fingerprint"] = material_fingerprint(program, offering)
+    return offering
 
 
 def ok_page(url, name, **extra):
@@ -178,6 +214,23 @@ class Runner:
                 self.r2_01_unchanged,
                 self.r2_02_formatting,
                 self.r2_03_unrelated,
+                self.r2_21_unrecognized_text,
+                self.r2_22_rolling_admissions,
+                self.r2_23_repeat_unresolved,
+                self.r2_24_equivalent_cycle_labels,
+                self.r2_25_historical_and_unannounced,
+                self.r2_26_two_sources_one_offering,
+                self.r2_27_monitor_after_approval,
+                self.r2_28_material_change_on_new_offering,
+                self.r2_29_partial_deadline,
+                self.r2_30_partial_location,
+                self.r2_31_partial_pay_and_fee,
+                self.r2_32_new_cycle_excerpts,
+                self.r2_33_negative_context,
+                self.r2_34_contradicted_candidate,
+                self.r2_35_cross_source_conflict,
+                self.r2_36_missing_authority,
+                self.r2_37_dry_run_seed,
                 self.r2_04_fetch_failure,
                 self.r2_05_missing_page,
                 self.r2_06_historical_unchanged,
@@ -271,11 +324,21 @@ class Runner:
             problems.append("footer leaked into the normalized fingerprint")
         if one(footer)["raw_sha256"] == one(base)["raw_sha256"]:
             problems.append("footer fixture did not change the raw bytes")
-        if one(extra)["classification"] != "formatting_only":
+        # Normalized reviewable text changed and no structured fact was identified.
+        # That is an unresolved source-change review, not a harmless formatting change.
+        if one(extra)["classification"] != "pending_update":
             problems.append(f"unrelated paragraph classified {one(extra)['classification']}")
         if store["candidates"]:
-            problems.append("unrelated text became a candidate")
-        self.check("R2-03", "Unrelated page changes do not invent a material fact", not problems, "; ".join(problems))
+            problems.append("unrelated text became a factual candidate")
+        export = render_unresolved_export(store)
+        if "Unresolved source-change review" not in export or "not approvable" not in export:
+            problems.append("unresolved review export missing")
+        self.check(
+            "R2-03",
+            "Footer noise is formatting-only; an unrelated paragraph is an unresolved review, not a fact",
+            not problems,
+            "; ".join(problems),
+        )
 
     def r2_04_fetch_failure(self):
         """R2-04 Fetch failure is an observation; approved facts and membership stay."""
@@ -770,6 +833,466 @@ class Runner:
             not problems,
             "; ".join(problems),
         )
+
+    def r2_21_unrecognized_text(self):
+        """Meaningful text the extractor does not understand becomes an unresolved review."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-21")
+        page = plus_paragraph(html("river_baseline.html"), "Students must submit two teacher recommendations.")
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-04-01T00:00:00Z")
+        export = render_unresolved_export(store)
+        open_items = [item for item in store.get("unresolved_reviews") or [] if item.get("status") == "open"]
+        problems = []
+        if one(report)["classification"] != "pending_update" or store["candidates"]:
+            problems.append(one(report)["classification"])
+        if len(open_items) != 1 or "not approvable" not in export:
+            problems.append("missing unresolved review export")
+        if "teacher recommendations" not in export:
+            problems.append("export does not show the unrecognized sentence")
+        self._demo_unresolved(export)
+        self.check("R2-21", "Meaningful unrecognized text is an unresolved review, not a harmless change", not problems, "; ".join(problems))
+
+    def r2_22_rolling_admissions(self):
+        """A fixed deadline replaced by rolling admissions is not formatting-only."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-22")
+        page = html("river_baseline.html").replace(
+            "Applications due March 15, 2026",
+            "Applications are accepted on a rolling basis.",
+        )
+        before = freeze_approved(store, RIVER_OID)
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-04-02T00:00:00Z")
+        after = freeze_approved(store, RIVER_OID)
+        problems = []
+        if one(report)["classification"] != "pending_update" or store["candidates"]:
+            problems.append(one(report)["classification"])
+        if offering_deadline(after["offering"]) != "2026-03-15" or after["revision_id"] != before["revision_id"]:
+            problems.append("approved deadline was changed or dropped")
+        self.check("R2-22", "Fixed deadline replaced by rolling admissions stays an unresolved review", not problems, "; ".join(problems))
+
+    def r2_23_repeat_unresolved(self):
+        """The same unresolved change does not create a second review item."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-23")
+        page = plus_paragraph(html("river_baseline.html"), "Students must submit two teacher recommendations.")
+        pages = river_html(page)
+        run(store, RIVER, pages, snaps, "2026-04-03T00:00:00Z")
+        run(store, RIVER, pages, snaps, "2026-04-04T00:00:00Z")
+        open_items = [item for item in store.get("unresolved_reviews") or [] if item.get("status") == "open"]
+        self.check(
+            "R2-23",
+            "Repeating the same unresolved change does not duplicate review work",
+            len(open_items) == 1 and open_items[0].get("rechecks") == 2 and not store["candidates"],
+            f"open={len(open_items)} rechecks={(open_items[0].get('rechecks') if open_items else None)} candidates={len(store['candidates'])}",
+        )
+
+    def r2_24_equivalent_cycle_labels(self):
+        """Equivalent cycle labels share one offering identity."""
+        self.check(
+            "R2-24",
+            "Equivalent annual-cycle labels are the same cycle",
+            cycle_key("2026-2027 school year") == cycle_key("School year 2026–27")
+            and not different_cycle("2026-2027 school year", "2026-27 school year")
+            and different_cycle("Summer 2026", "2026-2027 school year"),
+            f"keys {cycle_key('2026-2027 school year')} vs {cycle_key('School year 2026–27')}",
+        )
+
+    def r2_25_historical_and_unannounced(self):
+        """A past cycle or a hoped-for season is not a new offering."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-25")
+        historical = plus_paragraph(
+            html("harbor_2526.html"),
+            "During the 2024-2025 school year, teen docents gave weekend tours.",
+        )
+        wish = plus_paragraph(html("river_baseline.html"), "We hope to offer the program again in Summer 2027.")
+        harbor, _fetcher = run(store, HARBOR, {HARBOR_URL: {"status": 200, "body": historical, "content_type": "text/html"}}, snaps, "2026-04-05T00:00:00Z")
+        river, _fetcher = run(store, RIVER, river_html(wish), snaps, "2026-04-05T00:00:00Z")
+        ids = list(store["offerings"])
+        problems = []
+        if store["candidates"] or any("2024-2025" in oid or "summer-2027" in oid for oid in ids):
+            problems.append(f"candidates={list(store['candidates'])} ids={ids}")
+        if one(harbor)["classification"] == "next_cycle" or one(river)["classification"] == "next_cycle":
+            problems.append(f"{one(harbor)['classification']} / {one(river)['classification']}")
+        self.check("R2-25", "Historical and unannounced future mentions do not create offerings", not problems, "; ".join(problems))
+
+    def r2_26_two_sources_one_offering(self):
+        """Two known sources announcing the same cycle do not create two offerings."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-26")
+        other_url = "https://example.test/harbor/news"
+        other = source_with(HARBOR, source_id="harbor-news", url=other_url)
+        short = html("harbor_2627.html").replace("2026-2027", "2026-27")
+        first, _fetcher = run(store, HARBOR, ok_page(HARBOR_URL, "harbor_2627.html"), snaps, "2026-04-06T00:00:00Z")
+        second, _fetcher = run(store, other, {other_url: {"status": 200, "body": short, "content_type": "text/html"}}, snaps, "2026-04-06T00:00:00Z")
+        ids = {cand["offering_id"] for cand in store["candidates"].values()}
+        problems = []
+        if ids != {"fixture-harbor-museum-docent--2026-2027"}:
+            problems.append(f"offering ids {ids}")
+        if len(store["candidates"]) != 1 or not one(second)["duplicate_suppressed"]:
+            problems.append(f"count={len(store['candidates'])} second={one(second)['classification']} dup={one(second)['duplicate_suppressed']}")
+        # Two already-approved offerings for the same cycle stay distinct.
+        distinct = seed_store()
+        program = deepcopy(distinct["programs"][HARBOR_PID])
+        for oid, summary in (
+            ("fixture-harbor-docent-2627", "Weekend docents"),
+            ("fixture-harbor-summer-2627", "Summer studio"),
+        ):
+            offering = {"oid": oid, "cycle_kind": "academic_year", "cycle_label": "2026-2027 school year", "summary": summary}
+            rev = add_revision(
+                distinct, entity_id=oid, record_version=1, actor_kind="human",
+                change_reason="fixture", program=program, offering=offering,
+                role="approved", when="2026-01-15T12:00:00Z",
+            )
+            set_approved(distinct, oid, rev, when="2026-01-15T12:00:00Z")
+        before = set(distinct["candidates"])
+        ambiguous, _fetcher = run(distinct, HARBOR, ok_page(HARBOR_URL, "harbor_2627.html"), snaps, "2026-04-07T00:00:00Z")
+        if one(ambiguous)["classification"] != "pending_update" or set(distinct["candidates"]) != before:
+            problems.append(f"distinct offerings were collapsed: {one(ambiguous)['classification']}")
+        self.check("R2-26", "Two sources share one new offering; distinct same-year offerings stay distinct", not problems, "; ".join(problems))
+
+    def r2_27_monitor_after_approval(self):
+        """After approval, the same source is checked against the new offering."""
+        store, new_oid, historical = self._approve_harbor_cycle("r2-27")
+        snaps, _path = snap(self.tmp, "r2-27b")
+        report, _fetcher = run(store, HARBOR, ok_page(HARBOR_URL, "harbor_2627.html"), snaps, "2026-04-08T00:00:00Z")
+        problems = []
+        if one(report)["classification"] != "unchanged" or one(report)["candidate_id"]:
+            problems.append(one(report)["classification"])
+        if approved_facts(store, HARBOR_OID_2526)[1]["cycle_label"] != "2025-2026 school year":
+            problems.append("historical cycle changed")
+        if approved_facts(store, new_oid)[1]["cycle_label"] != "2026-2027 school year":
+            problems.append("new offering was not the comparison target")
+        if historical != revision_record(store, store["approved"][HARBOR_OID_2526]["revision_id"]):
+            problems.append("historical revision changed on the later check")
+        self.check("R2-27", "A later check recognizes the approved new-cycle offering", not problems, "; ".join(problems))
+
+    def r2_28_material_change_on_new_offering(self):
+        """A later deadline change is staged against the new offering, not 2025-2026."""
+        store, new_oid, historical = self._approve_harbor_cycle("r2-28")
+        snaps, _path = snap(self.tmp, "r2-28b")
+        again, _fetcher = run(store, HARBOR, ok_page(HARBOR_URL, "harbor_2627.html"), snaps, "2026-04-08T00:00:00Z")
+        page = html("harbor_2627.html").replace("August 1, 2026", "September 1, 2026")
+        report, _fetcher = run(store, HARBOR, {HARBOR_URL: {"status": 200, "body": page, "content_type": "text/html"}}, snaps, "2026-04-09T00:00:00Z")
+        detail = one(report)
+        cand = store["candidates"].get(detail["candidate_id"] or "")
+        proposed = (revision_record(store, (cand or {}).get("proposed_revision_id")) or {}).get("record", {}).get("offering")
+        problems = []
+        if detail["classification"] != "material_change" or not cand:
+            problems.append(detail["classification"])
+        elif cand.get("offering_id") != new_oid or cand.get("source_offering_id") == HARBOR_OID_2526:
+            problems.append(f"staged against {cand.get('offering_id')} source {cand.get('source_offering_id')}")
+        if offering_deadline(proposed) != "2026-09-01":
+            problems.append(f"proposed {offering_deadline(proposed)}")
+        if offering_deadline(approved_facts(store, new_oid)[1]) != "2026-08-01":
+            problems.append("approved new deadline was overwritten")
+        if revision_record(store, store["approved"][HARBOR_OID_2526]["revision_id"]) != historical:
+            problems.append("historical offering was rewritten")
+        self._demo_followup(new_oid, one(again)["classification"], detail, cand, proposed)
+        self.check("R2-28", "Material change after approval targets the new offering's approved revision", not problems, "; ".join(problems))
+
+    def r2_29_partial_deadline(self):
+        """Changing the final deadline keeps the priority deadline."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-29")
+        program, offering = approved_facts(store, RIVER_OID)
+        offering = deepcopy(offering)
+        offering["app"]["deadlines"] = [
+            {"kind": "priority", "date": "2026-02-01", "year": 2026, "month": 2, "day": 1, "precision": "day", "certainty": "confirmed", "raw": "February 1, 2026"},
+            {"kind": "final", "date": "2026-03-15", "year": 2026, "month": 3, "day": 15, "precision": "day", "certainty": "confirmed", "raw": "March 15, 2026"},
+        ]
+        self._save_offering(store, RIVER_OID, program, offering)
+        page = plus_paragraph(html("river_deadline.html"), "Priority deadline: February 1, 2026")
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-04-10T00:00:00Z")
+        cand = store["candidates"].get(one(report)["candidate_id"] or "")
+        proposed = (revision_record(store, (cand or {}).get("proposed_revision_id")) or {}).get("record", {}).get("offering")
+        kinds = {(item.get("kind"), item.get("date")) for item in ((proposed or {}).get("app") or {}).get("deadlines") or []}
+        self.check(
+            "R2-29",
+            "A final-deadline change preserves the other deadline",
+            one(report)["classification"] == "material_change"
+            and ("priority", "2026-02-01") in kinds
+            and ("final", "2026-04-01") in kinds
+            and ("final", "2026-03-15") not in kinds,
+            f"classification={one(report)['classification']} deadlines={kinds}",
+        )
+
+    def r2_30_partial_location(self):
+        """A city change keeps the venue, street, and the other location."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-30")
+        program, offering = approved_facts(store, RIVER_OID)
+        offering = deepcopy(offering)
+        offering["loc"].append({"venue": "Info table", "city": "College Park", "state": "MD", "kind": "information"})
+        self._save_offering(store, RIVER_OID, program, offering)
+        page = html("river_baseline.html").replace(
+            "Location: River Lab, 1000 Water St, Bladensburg, MD 20710",
+            "Location: River Lab, 1000 Water St, Alexandria, VA 22314",
+        )
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-04-11T00:00:00Z")
+        cand = store["candidates"].get(one(report)["candidate_id"] or "")
+        locs = ((revision_record(store, (cand or {}).get("proposed_revision_id")) or {}).get("record", {}).get("offering") or {}).get("loc") or []
+        problems = []
+        if one(report)["classification"] != "material_change" or len(locs) != 2:
+            problems.append(f"{one(report)['classification']} locs={locs}")
+        else:
+            if locs[0].get("city") != "Alexandria" or locs[0].get("venue") != "River Lab" or locs[0].get("addr") != "1000 Water St":
+                problems.append(f"first location {locs[0]}")
+            if locs[1].get("city") != "College Park" or locs[1].get("venue") != "Info table":
+                problems.append(f"second location {locs[1]}")
+        self.check("R2-30", "A location change preserves unrelated location fields", not problems, "; ".join(problems))
+
+    def r2_31_partial_pay_and_fee(self):
+        """Pay and fee edits keep stipend, guarantee, and waiver fields."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-31")
+        program, offering = approved_facts(store, RIVER_OID)
+        offering = deepcopy(offering)
+        offering["comp"]["items"].append({"kind": "stipend", "raw": "transit card"})
+        offering["fee"] = {"status": "required", "amount": 50, "raw": "$50", "waiver": "fee waived for free-lunch students"}
+        self._save_offering(store, RIVER_OID, program, offering)
+        page = html("river_baseline.html").replace("Pay: $15/hour", "Pay: $18/hour").replace("Fee: no fee", "Fee: $25")
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-04-12T00:00:00Z")
+        cand = store["candidates"].get(one(report)["candidate_id"] or "")
+        proposed = (revision_record(store, (cand or {}).get("proposed_revision_id")) or {}).get("record", {}).get("offering") or {}
+        items = (proposed.get("comp") or {}).get("items") or []
+        wage = next((item for item in items if item.get("kind") == "wage"), {})
+        stipend = next((item for item in items if item.get("kind") == "stipend"), {})
+        fee = proposed.get("fee") or {}
+        problems = []
+        if wage.get("min") != 18.0 or stipend.get("raw") != "transit card" or proposed.get("comp", {}).get("guaranteed") is not True:
+            problems.append(f"comp {proposed.get('comp')}")
+        if fee.get("amount") != 25 or fee.get("waiver") != "fee waived for free-lunch students" or fee.get("status") != "required":
+            problems.append(f"fee {fee}")
+        self.check("R2-31", "Pay and fee changes preserve fields the page did not state", not problems, "; ".join(problems))
+
+    def r2_32_new_cycle_excerpts(self):
+        """Every populated new-cycle fact has an excerpt, and unstated qualifiers stay off."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-32")
+        report, _fetcher = run(store, HARBOR, ok_page(HARBOR_URL, "harbor_2627.html"), snaps, "2026-04-13T00:00:00Z")
+        cand = store["candidates"][one(report)["candidate_id"]]
+        proposed = revision_record(store, cand["proposed_revision_id"])["record"]["offering"]
+        evidence = one(report)["evidence"]["affected_fields"]
+        covered = {row["field"] for row in evidence if row.get("excerpt")}
+        problems = []
+        for key in ("cycle_label", "cycle_kind", "ann", "app"):
+            if proposed.get(key) in (None, {}, []) :
+                continue
+            field = "app.deadlines" if key == "app" else key
+            if field not in covered and key not in covered:
+                problems.append(f"no excerpt for {key}")
+        deadline = (proposed.get("app") or {}).get("deadlines") or [{}]
+        if deadline[0].get("kind") == "final":
+            problems.append("final was inferred")
+        if (proposed.get("comp") or {}).get("guaranteed") is True:
+            problems.append("guaranteed pay was inferred")
+        self.check("R2-32", "New-cycle facts have their own excerpts and no inferred qualifiers", not problems, "; ".join(problems))
+
+    def r2_33_negative_context(self):
+        """Unrelated, negated, and other-program statements are not facts about this offering."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-33")
+        page = html("river_baseline.html")
+        for sentence in (
+            "The optional orientation session has been cancelled.",
+            "The internship has not been cancelled.",
+            "The museum cafe pays staff $18/hour.",
+            "The junior counselor program applications are due April 1, 2026.",
+            "We hope to offer the program again in Summer 2027.",
+            "During the 2024-2025 school year the lab hosted a picnic.",
+        ):
+            page = plus_paragraph(page, sentence)
+        before = freeze_approved(store, RIVER_OID)
+        report, _fetcher = run(store, RIVER, river_html(page), snaps, "2026-04-14T00:00:00Z")
+        after = freeze_approved(store, RIVER_OID)
+        problems = []
+        if store["candidates"] or one(report)["classification"] in ("material_change", "next_cycle", "first_party_cancellation"):
+            problems.append(one(report)["classification"])
+        if after["revision_id"] != before["revision_id"] or offering_deadline(after["offering"]) != "2026-03-15":
+            problems.append("approved facts changed")
+        if (after["offering"] or {}).get("reported_lifecycle") == "cancelled":
+            problems.append("unrelated cancellation was applied")
+        self.check("R2-33", "Unrelated and negated statements do not change this offering", not problems, "; ".join(problems))
+
+    def r2_34_contradicted_candidate(self):
+        """Restoring the approved deadline makes the earlier workbook unapprovable."""
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-34")
+        replace_deadline(store, RIVER_OID, "2026-04-01", "April 1, 2026")
+        april15 = html("river_baseline.html").replace("Applications due March 15, 2026", "Applications due April 15, 2026")
+        april1 = html("river_baseline.html").replace("Applications due March 15, 2026", "Applications due April 1, 2026")
+        first, _fetcher = run(store, RIVER, river_html(april15), snaps, "2026-04-15T00:00:00Z")
+        cand = store["candidates"][one(first)["candidate_id"]]
+        workbook, _count = export_workbook(store)
+        failed, _fetcher = run(store, RIVER, {RIVER_URL: {"error": "timeout"}}, snaps, "2026-04-16T00:00:00Z")
+        if cand["status"] != "pending":
+            self.check("R2-34", "A restored value contradicts the pending candidate", False, "fetch failure changed the candidate")
+            return
+        restored, _fetcher = run(store, RIVER, river_html(april1), snaps, "2026-04-17T00:00:00Z")
+        stale = set_decisions(workbook, {cand["candidate_id"]: {"Decision": "Approve", "Review notes": "old sheet"}})
+        _store, _notes, results = import_workbook(store, stale, now="2026-04-18T00:00:00Z")
+        approved = approved_facts(store, RIVER_OID)[1]
+        proposed = revision_record(store, cand["proposed_revision_id"])["record"]["offering"]
+        problems = []
+        if store["candidates"][cand["candidate_id"]]["status"] != "contradicted":
+            problems.append(store["candidates"][cand["candidate_id"]]["status"])
+        if results[0]["status"] != "stale":
+            problems.append(str(results[0]))
+        if offering_deadline(approved) != "2026-04-01":
+            problems.append(f"approved {offering_deadline(approved)}")
+        if offering_deadline(proposed) != "2026-04-15":
+            problems.append("history of the April 15 proposal was removed")
+        if store.get("removals") or RIVER_OID not in store["memberships"]:
+            problems.append("membership changed")
+        if one(restored)["classification"] not in ("unchanged", "formatting_only"):
+            problems.append(one(restored)["classification"])
+        self._demo_contradicted(results[0], cand["candidate_id"], offering_deadline(approved), offering_deadline(proposed))
+        self.check("R2-34", "A candidate contradicted by a restored value cannot be approved", not problems, "; ".join(problems))
+
+    def r2_35_cross_source_conflict(self):
+        """A second source's different fact does not invalidate the first candidate."""
+        def scenario(order):
+            local = seed_store()
+            snaps, _path = snap(self.tmp, "r2-35-" + order)
+            april = html("river_baseline.html").replace("Applications due March 15, 2026", "Applications due April 15, 2026")
+            may = html("river_baseline.html").replace("Applications due March 15, 2026", "Applications due May 1, 2026")
+            other_url = "https://example.test/river-lab/apply"
+            other = source_with(RIVER, source_id="river-apply", url=other_url)
+            pages = {
+                "april": (RIVER, river_html(april)),
+                "may": (other, {other_url: {"status": 200, "body": may, "content_type": "text/html"}}),
+            }
+            first_name, second_name = ("april", "may") if order == "april-first" else ("may", "april")
+            source, page = pages[first_name]
+            run(local, source, page, snaps, "2026-04-19T00:00:00Z")
+            source, page = pages[second_name]
+            run(local, source, page, snaps, "2026-04-20T00:00:00Z")
+            pending = [cand for cand in local["candidates"].values() if cand.get("status") in ("pending", "held")]
+            superseded = [cand for cand in local["candidates"].values() if cand.get("status") == "superseded"]
+            export = render_unresolved_export(local)
+            return pending, superseded, export
+
+        first_pending, first_superseded, first_export = scenario("april-first")
+        second_pending, second_superseded, second_export = scenario("may-first")
+        problems = []
+        if len(first_pending) != 2 or first_superseded or len(second_pending) != 2 or second_superseded:
+            problems.append(f"april-first pending={len(first_pending)} superseded={len(first_superseded)}; may-first pending={len(second_pending)} superseded={len(second_superseded)}")
+        if "conflict" not in first_export.lower() or "conflict" not in second_export.lower():
+            problems.append("conflict was not exported")
+        self.check("R2-35", "Cross-source conflicts stay reviewable and are not invalidated by order", not problems, "; ".join(problems))
+
+    def r2_36_missing_authority(self):
+        """Missing source authority cannot stage a factual candidate."""
+        from monitor.inventory import validate_source
+        validated = validate_source({
+            "source_id": "bare",
+            "program_id": RIVER_PID,
+            "offering_id": RIVER_OID,
+            "url": RIVER_URL,
+        })
+        store = seed_store()
+        snaps, _path = snap(self.tmp, "r2-36")
+        source = source_with(RIVER, source_authority="unknown")
+        report, _fetcher = run(store, source, ok_page(RIVER_URL, "river_deadline.html"), snaps, "2026-04-21T00:00:00Z")
+        self.check(
+            "R2-36",
+            "Unknown source authority does not default to first-party or stage a fact",
+            validated["source_authority"] == "unknown"
+            and one(report)["classification"] == "pending_update"
+            and not store["candidates"],
+            f"authority={validated['source_authority']} class={one(report)['classification']}",
+        )
+
+    def r2_37_dry_run_seed(self):
+        """Dry-run with fixture seeding writes no store, snapshot, or report file."""
+        workspace = Path(self.tmp) / "dry-seed-ws"
+        state = Path(self.tmp) / "dry-seed-state"
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "scripts" / "monitor_tool.py"),
+                "--workspace", str(workspace),
+                "--state-root", str(state),
+                "--inventory", str(ROOT / "testdata" / "round2" / "inventory.json"),
+                "--fixtures", str(FIXTURES / "manifest.json"),
+                "--source", "river-official",
+                "--seed-fixtures",
+                "--dry-run",
+                "--now", "2026-04-22T00:00:00Z",
+            ],
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+        written = []
+        if workspace.exists():
+            written.extend(path for path in workspace.rglob("*") if path.is_file())
+        if state.exists():
+            written.extend(path for path in state.rglob("*") if path.is_file())
+        self.check(
+            "R2-37",
+            "Dry-run with --seed-fixtures does not write a review store or monitor files",
+            proc.returncode == 0 and not written and "classification: unchanged" in proc.stdout,
+            f"code={proc.returncode} files={written} err={proc.stderr[-300:]}",
+        )
+
+    def _save_offering(self, store, oid, program, offering):
+        program = deepcopy(program)
+        offering = deepcopy(offering)
+        rev_id = store["approved"][oid]["revision_id"]
+        for rev in store["revisions"]:
+            if rev["revision_id"] == rev_id:
+                rev["record"]["offering"] = offering
+                rev["record"]["program"] = program
+        store["offerings"][oid] = {**offering, "program_id": program["pid"]}
+        store["approved"][oid]["facts_fingerprint"] = material_fingerprint(program, offering)
+
+    def _approve_harbor_cycle(self, name):
+        store = seed_store()
+        snaps, _path = snap(self.tmp, name)
+        historical = deepcopy(revision_record(store, store["approved"][HARBOR_OID_2526]["revision_id"]))
+        report, _fetcher = run(store, HARBOR, ok_page(HARBOR_URL, "harbor_2627.html"), snaps, "2026-03-03T00:00:00Z")
+        cand = store["candidates"][one(report)["candidate_id"]]
+        workbook, _count = export_workbook(store)
+        approved = set_decisions(workbook, {cand["candidate_id"]: {"Decision": "Approve", "Review notes": "fixture"}})
+        import_workbook(store, approved, now="2026-03-05T00:00:00Z")
+        return store, cand["offering_id"], historical
+
+    def _demo_unresolved(self, export):
+        text = "===== DEMO unresolved source-change review export =====\n" + export
+        self.demo.append(text)
+        print(text)
+
+    def _demo_followup(self, new_oid, again_classification, detail, cand, proposed):
+        lines = [
+            "===== DEMO monitor approved new-cycle offering, then stage a material change =====",
+            f"new offering: {new_oid}",
+            f"subsequent check of the same announcement: {again_classification}",
+            f"later classification: {detail['classification']}",
+            f"candidate: {(cand or {}).get('candidate_id')}",
+            f"candidate offering: {(cand or {}).get('offering_id')}",
+            f"candidate source offering: {(cand or {}).get('source_offering_id')}",
+            f"proposed deadline: {offering_deadline(proposed)}",
+            f"historical offering left at 2025-2026: {HARBOR_OID_2526}",
+            "",
+        ]
+        text = "\n".join(lines)
+        self.demo.append(text)
+        print(text)
+
+    def _demo_contradicted(self, result, candidate_id, approved_deadline, proposed_deadline):
+        lines = [
+            "===== DEMO contradicted candidate cannot be approved =====",
+            "approved deadline: April 1, 2026",
+            "source changed to: April 15, 2026",
+            f"candidate: {candidate_id}",
+            "source restored to: April 1, 2026",
+            f"uploaded earlier workbook: {result.get('status')} ({result.get('reason')})",
+            f"approved deadline after upload: {approved_deadline}",
+            f"stored proposal still says: {proposed_deadline}",
+            "",
+        ]
+        text = "\n".join(lines)
+        self.demo.append(text)
+        print(text)
 
     def r2_policy_and_cli(self):
         """Transport policy, dry run, and the operator CLI stay off the network."""

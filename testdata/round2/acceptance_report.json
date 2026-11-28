@@ -1,5 +1,5 @@
 {
-  "passed": 22,
+  "passed": 39,
   "failed": 0,
   "results": [
     {
@@ -16,7 +16,109 @@
     },
     {
       "id": "R2-03",
-      "title": "Unrelated page changes do not invent a material fact",
+      "title": "Footer noise is formatting-only; an unrelated paragraph is an unresolved review, not a fact",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-21",
+      "title": "Meaningful unrecognized text is an unresolved review, not a harmless change",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-22",
+      "title": "Fixed deadline replaced by rolling admissions stays an unresolved review",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-23",
+      "title": "Repeating the same unresolved change does not duplicate review work",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-24",
+      "title": "Equivalent annual-cycle labels are the same cycle",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-25",
+      "title": "Historical and unannounced future mentions do not create offerings",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-26",
+      "title": "Two sources share one new offering; distinct same-year offerings stay distinct",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-27",
+      "title": "A later check recognizes the approved new-cycle offering",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-28",
+      "title": "Material change after approval targets the new offering's approved revision",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-29",
+      "title": "A final-deadline change preserves the other deadline",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-30",
+      "title": "A location change preserves unrelated location fields",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-31",
+      "title": "Pay and fee changes preserve fields the page did not state",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-32",
+      "title": "New-cycle facts have their own excerpts and no inferred qualifiers",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-33",
+      "title": "Unrelated and negated statements do not change this offering",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-34",
+      "title": "A candidate contradicted by a restored value cannot be approved",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-35",
+      "title": "Cross-source conflicts stay reviewable and are not invalidated by order",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-36",
+      "title": "Unknown source authority does not default to first-party or stage a fact",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "R2-37",
+      "title": "Dry-run with --seed-fixtures does not write a review store or monitor files",
       "ok": true,
       "detail": ""
     },

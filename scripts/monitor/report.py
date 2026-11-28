@@ -99,5 +99,67 @@ def render(report):
                 )
             for excerpt in evidence.get("supporting_excerpts") or []:
                 lines.append(f"excerpt: {excerpt}")
+        if item.get("fact_checked") is False:
+            lines.append("fact_checked: false")
+        lines.append("")
+    export = report.get("unresolved_export")
+    if export:
+        lines.append(export.rstrip())
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def upsert_unresolved(store, item):
+    """Keep one open review item per source and content. Repeats only increment rechecks."""
+    items = store.setdefault("unresolved_reviews", [])
+    for existing in items:
+        if existing.get("review_id") == item["review_id"] and existing.get("status") == "open":
+            existing["rechecks"] = int(existing.get("rechecks") or 1) + 1
+            existing["last_seen_at"] = item.get("detected_at")
+            return existing, False
+    item = dict(item)
+    item["rechecks"] = 1
+    item["status"] = "open"
+    items.append(item)
+    return item, True
+
+
+def resolve_unresolved(store, source_id, kind, now):
+    resolved = []
+    for item in store.get("unresolved_reviews") or []:
+        if item.get("source_id") == source_id and item.get("kind") == kind and item.get("status") == "open":
+            item["status"] = "resolved"
+            item["resolved_at"] = now
+            resolved.append(item["review_id"])
+    return resolved
+
+
+def render_unresolved_export(store):
+    """Plain-text review list. These rows are not approvable factual revisions."""
+    lines = [
+        "Unresolved source-change review",
+        "These items are not approvable factual revisions.",
+        "Turn one into supported structured facts before anyone approves a change.",
+        "Do not treat this list as a workbook Decision sheet.",
+        "",
+    ]
+    open_items = [item for item in store.get("unresolved_reviews") or [] if item.get("status") == "open"]
+    if not open_items:
+        lines.append("No unresolved source changes.")
+        return "\n".join(lines) + "\n"
+    for item in open_items:
+        lines.append(f"Review id: {item.get('review_id')}")
+        lines.append(f"Kind: {item.get('kind')}")
+        lines.append(f"Source: {item.get('source_id')}")
+        lines.append(f"Program: {item.get('program_id')}")
+        lines.append(f"Offering: {item.get('offering_id')}")
+        lines.append(f"Official URL: {item.get('official_url')}")
+        lines.append(f"Snapshot: {item.get('snapshot_id')}")
+        lines.append(f"Detected: {item.get('detected_at')}")
+        lines.append(f"Times seen: {item.get('rechecks')}")
+        lines.append(f"Why it is unresolved: {item.get('note')}")
+        if item.get("excerpt"):
+            lines.append(f"Excerpt: {item.get('excerpt')}")
+        lines.append("Status: open. Approving this item does nothing; it is not a candidate revision.")
+        lines.append("")
+    return "\n".join(lines)

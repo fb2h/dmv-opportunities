@@ -40,8 +40,9 @@ Known-source checks and new-program discovery are separate. This round does not 
 
 | Result | What you see | What is written |
 | --- | --- | --- |
-| Unchanged | The meaningful text matches the last good check, and explicit facts match the approved offering. | A successful check and a snapshot. No candidate. |
-| Formatting / non-material | The raw page changed (whitespace, markup, footer, navigation, or an unrelated paragraph) but no structured fact did. | An observation. No factual candidate. |
+| Unchanged | Supported facts match the approved offering, and the reviewable text has no passage the extractor cannot read. | A successful check and a snapshot. No candidate. |
+| Formatting only | The raw HTML changed and the normalized reviewable text is identical. Whitespace, scripts, styles, footers, and navigation are the usual cause. | An observation. No factual candidate. |
+| Unresolved source change | Reviewable text contains a passage this extractor cannot classify, or a structured field may have changed but the extractor cannot tell which component. A fixed deadline replaced by rolling admissions is this case, not a formatting change. | A deduplicated row in the unresolved review list. Not an approvable revision. |
 | Fetch failure | Timeout, connection error, 403, TLS error, empty shell, or a PDF with no text. | An observation. The approved revision stays. |
 | Missing page | HTTP 404 or 410. | An observation on the report. Not a cancellation and not a removal. |
 | Pending / ambiguous | The page changed and the monitor cannot safely turn that into one supported fact, or the redirect left the official host. | An observation with the snapshot. No invented fact. A redirect to another host is not used as evidence. |
@@ -100,4 +101,39 @@ A candidate created this way is reviewed with the existing Round 1 tool (`export
 
 ## Why a changed page is not automatically a changed fact
 
-Footers, navigation, analytics, whitespace, and unrelated paragraphs change the raw hash without changing a directory fact. The monitor records those as observations. It opens a factual candidate only when it can show the field, the previous approved value, the proposed value, the official URL, the snapshot, and the sentence that supports the new value.
+A raw hash change whose normalized text is identical is formatting only. Any other reviewable passage that the extractor cannot tie to one supported fact becomes an unresolved source-change review. The operator report and `unresolved-review.txt` in the state directory list those items in plain text. They are not workbook rows and they cannot be approved. The same passage on a later check updates the same review item instead of opening another one.
+
+A factual candidate is opened only when the monitor can show the field, the previous approved value, the proposed value, the official URL, the snapshot, and the sentence that supports the new value. A proposed revision keeps every other approved component of that field. If the page does not say which deadline, location, wage, or fee component changed, the result is an unresolved review rather than a simplified replacement.
+
+## Extraction limitations
+
+The extractor is a set of rules for a few explicit sentences. It is not a general reader of web pages, and a run that does not fit the supported list was not fact-checked.
+
+Supported extraction, and only when the sentence is about this program rather than another activity on the page:
+
+- An announced cycle: `Cycle: Summer 2026`, `Announcing the 2026-2027 school year`, or `2026-27 school year` on an announcement line. `2026-27` and `2026-2027` are the same cycle. The offering id is the program id plus that cycle, so two sources do not create two offerings.
+- One application deadline, or a priority deadline and a final deadline when each line says which it is.
+- Hourly pay (`$18/hour`) and the word unpaid.
+- A grade range (`rising grades 10-12`).
+- A fee line (`Fee: no fee` or `Fee: $25`).
+- Delivery (`in person`, `online`, `hybrid`).
+- One `Location:` line that names a city.
+- `Program runs June 15, 2026 to August 7, 2026`.
+- A cancellation sentence about this program (`has been cancelled`), with the official URL and that sentence. `not been cancelled`, an orientation or cafe, and a rumor are not cancellations.
+
+Partial extraction:
+
+- A deadline, wage, fee, grade, or location update changes only the component the sentence states. Other deadlines, stipend items, a fee waiver, a grade basis, a street, and a second location stay as approved.
+- A new-cycle candidate contains only fields whose sentence is stored with the candidate. It does not mark pay as guaranteed, a deadline as final, or eligibility as unrestricted unless the sentence says so.
+- Equivalent cycle labels are recognized. A historical sentence or “we hope to offer this again in Summer 2027” is not a new offering.
+
+Unsupported or ambiguous, recorded for review and not fact-checked:
+
+- Requirements, essays, recommendation counts, rolling admissions, and other prose without a pattern above.
+- Two different announced cycles, or two approved offerings that already share the cycle the page announces.
+- A pay, deadline, or cancellation sentence that also names a different program.
+- Several wages, several unlabeled deadlines, or a city that cannot be matched to one of several locations.
+- A binary PDF. The bytes are stored and the check is a fetch failure. There is no PDF text extractor and no OCR.
+- A page that is only a script, or any page that needs a browser to show its text. That is a fetch failure, not evidence the opportunity ended.
+
+The monitor does not crawl, render JavaScript, or call an AI API. Those are out of scope until a separate live-source pilot.

@@ -18,13 +18,14 @@ from review.store import approved_facts, atomic_write_json, bump_lock, utcnow
 from .normalize import as_bytes, reviewable_text, sha256_bytes, sha256_text
 from .propose import (
     apply_material_changes,
+    approved_offerings_for_cycle,
     assess,
     build_next_offering,
     next_offering_id,
     stable_program,
     unstated_cycle_fields,
 )
-from .report import render, summarize
+from .report import render, render_unresolved_export, resolve_unresolved, summarize, upsert_unresolved
 from .snapshots import EphemeralSnapshots, snapshot_id_for
 
 
@@ -47,16 +48,25 @@ def _js_shell(body, reviewable):
     return b"<script" in raw
 
 
-def _supersede(store, *, target_oid, source_oid, classification, fingerprint, now):
+def _supersede(store, *, target_oid, source_oid, source_id, classification, fingerprint, now):
+    """Supersede an older proposal from this same source only.
+
+    A later check from a different official source must not invalidate a
+    candidate just because it was processed afterward.
+    """
     superseded = []
     for cand in store.get("candidates", {}).values():
         if cand.get("status") not in ("pending", "held"):
+            continue
+        origin = cand.get("monitor_source_id")
+        if origin and origin != source_id:
             continue
         same_target = cand.get("offering_id") == target_oid
         same_next = (
             classification == "next_cycle"
             and cand.get("review_reason") == "next_cycle"
             and cand.get("source_offering_id") == source_oid
+            and (not origin or origin == source_id)
         )
         if not same_target and not same_next:
             continue
@@ -66,12 +76,53 @@ def _supersede(store, *, target_oid, source_oid, classification, fingerprint, no
         cand["superseded_at"] = now
         notes = list(cand.get("monitor_notes") or [])
         notes.append(
-            "Newer source observation recorded a different fact. "
+            "A later check of the same source recorded a different fact. "
             "This candidate's proposed facts were not changed."
         )
         cand["monitor_notes"] = notes
         superseded.append(cand["candidate_id"])
     return superseded
+
+
+def _contradict_restored(store, source_id, offering_id, approved_fingerprint, now):
+    """The same source again matches the approved revision, so its open proposal is stale."""
+    contradicted = []
+    if not approved_fingerprint:
+        return contradicted
+    for cand in store.get("candidates", {}).values():
+        if cand.get("status") not in ("pending", "held"):
+            continue
+        if cand.get("monitor_source_id") != source_id:
+            continue
+        if cand.get("offering_id") != offering_id and cand.get("source_offering_id") != offering_id:
+            continue
+        if cand.get("material_facts_fingerprint") == approved_fingerprint:
+            continue
+        cand["status"] = "contradicted"
+        cand["contradicted_at"] = now
+        notes = list(cand.get("monitor_notes") or [])
+        notes.append(
+            "A later check of the same source matches the approved revision again. "
+            "This candidate can no longer be approved. The approved revision was not changed."
+        )
+        cand["monitor_notes"] = notes
+        contradicted.append(cand["candidate_id"])
+    return contradicted
+
+
+def _other_source_conflicts(store, target_oid, source_id, fingerprint):
+    conflicts = []
+    for cand in store.get("candidates", {}).values():
+        if cand.get("status") not in ("pending", "held"):
+            continue
+        if cand.get("offering_id") != target_oid:
+            continue
+        origin = cand.get("monitor_source_id")
+        if not origin or origin == source_id:
+            continue
+        if cand.get("material_facts_fingerprint") != fingerprint:
+            conflicts.append(cand)
+    return conflicts
 
 
 def _annotate_observation(store, observation_id, extra):
@@ -86,6 +137,8 @@ def _attach_evidence(store, candidate_id, evidence, now):
     cand = store.get("candidates", {}).get(candidate_id)
     if not cand:
         return
+    if "monitor_source_id" not in cand:
+        cand["monitor_source_id"] = evidence.get("source_id")
     if "monitor_evidence" not in cand:
         cand["monitor_evidence"] = evidence
     else:
@@ -146,6 +199,8 @@ def _persist_state(state_root, report):
     })
     with open(os.path.join(state_root, "last_report.txt"), "w", encoding="utf-8") as fh:
         fh.write(report.get("text") or "")
+    with open(os.path.join(state_root, "unresolved-review.txt"), "w", encoding="utf-8") as fh:
+        fh.write(report.get("unresolved_export") or "")
 
 
 def run_monitor(store, sources, fetcher, snapshots, *, now=None, dry_run=False, state_root=None):
@@ -163,6 +218,7 @@ def run_monitor(store, sources, fetcher, snapshots, *, now=None, dry_run=False, 
         "checked_at": stamp,
         "counts": summarize(details),
         "sources": details,
+        "unresolved_export": render_unresolved_export(store),
     }
     report["text"] = render(report)
     if state_root and not dry_run:
@@ -226,6 +282,9 @@ def _check_one(store, source, fetcher, snapshots, now):
     }
 
     approved_program, approved_offering = approved_facts(store, source["offering_id"])
+    comparison_program, comparison_offering = approved_program, approved_offering
+    comparison_oid = source["offering_id"]
+    field_excerpts = {}
     classification = None
     excerpts = []
     changes = []
@@ -253,10 +312,22 @@ def _check_one(store, source, fetcher, snapshots, now):
         normalized_changed = bool(prior and prior.get("normalized_sha256") != norm_sha)
         first_run = prior is None
         from .extract import extract
-        extracted = extract(reviewable)
+        program_name = (approved_program or {}).get("name")
+        extracted = extract(reviewable, program_name=program_name)
+        if extracted.cycle_label and extracted.cycle_announced:
+            matches = approved_offerings_for_cycle(store, source["program_id"], extracted.cycle_label)
+            if len(matches) > 1:
+                extracted.ambiguous = True
+                extracted.ambiguity_reasons.append(
+                    "more than one approved offering already uses this cycle; not choosing one"
+                )
+            elif len(matches) == 1:
+                comparison_oid, comparison_program, comparison_offering = matches[0]
         decision = assess(
-            approved_offering, extracted,
+            comparison_offering, extracted,
             raw_changed=raw_changed, normalized_changed=normalized_changed, first_run=first_run,
+            current_text=reviewable, prior_text=(prior or {}).get("reviewable_text") or "",
+            program_name=(comparison_program or approved_program or {}).get("name") or "",
         )
         classification = decision["classification"]
         excerpts = list(decision["excerpts"])
@@ -284,17 +355,18 @@ def _check_one(store, source, fetcher, snapshots, now):
             detail["note"] = "cancellation was missing an official link or excerpt"
         elif classification == "material_change":
             proposed_program, proposed_offering = apply_material_changes(
-                approved_program, approved_offering, changes, extracted,
+                comparison_program, comparison_offering, changes, extracted,
             )
         elif classification == "next_cycle":
-            proposed_oid = next_offering_id(source["offering_id"], extracted.cycle_label)
-            proposed_program = stable_program(approved_program or store.get("programs", {}).get(source["program_id"]) or {"pid": source["program_id"]})
-            proposed_offering = build_next_offering(extracted, proposed_oid)
+            proposed_oid = next_offering_id(source["program_id"], extracted.cycle_label)
+            proposed_program = stable_program(comparison_program or approved_program or store.get("programs", {}).get(source["program_id"]) or {"pid": source["program_id"]})
+            proposed_offering, field_excerpts = build_next_offering(extracted, proposed_oid)
+            detail["field_excerpts"] = field_excerpts
         elif classification in ("unchanged", "formatting_only"):
             stage_outcome = classification
-            if approved_program is not None:
-                proposed_program = deepcopy(approved_program)
-                proposed_offering = deepcopy(approved_offering)
+            if comparison_program is not None:
+                proposed_program = deepcopy(comparison_program)
+                proposed_offering = deepcopy(comparison_offering)
         else:
             stage_outcome = classification
 
@@ -314,9 +386,16 @@ def _check_one(store, source, fetcher, snapshots, now):
         target_oid = source["offering_id"]
 
     if fingerprint and classification in ("material_change", "next_cycle", "first_party_cancellation"):
+        conflicts = _other_source_conflicts(store, target_oid, source["source_id"], fingerprint)
+        if conflicts:
+            detail["conflict_with"] = [cand["candidate_id"] for cand in conflicts]
+            detail["note"] = (detail["note"] + "; " if detail["note"] else "") + (
+                "another official source has a different open proposal; neither candidate was invalidated for processing order"
+            )
         superseded = _supersede(
             store, target_oid=target_oid, source_oid=source["offering_id"],
-            classification=classification, fingerprint=fingerprint, now=now,
+            source_id=source["source_id"], classification=classification,
+            fingerprint=fingerprint, now=now,
         )
         detail["superseded_candidate_ids"] = superseded
         if superseded and classification != "next_cycle":
@@ -325,10 +404,11 @@ def _check_one(store, source, fetcher, snapshots, now):
     links = []
     if fetched.get("final_url") and not detail["unexpected_redirect"] and fetched.get("kind") == "ok":
         links = [fetched["final_url"]]
+    staged_offering_id = comparison_oid if classification == "material_change" else source["offering_id"]
     observation = {
         "observation_id": observation_id,
         "program_id": source["program_id"],
-        "offering_id": source["offering_id"],
+        "offering_id": staged_offering_id,
         "source_id": source["source_id"],
         "observed_at": now,
         "extracted_text": reviewable if fetched.get("kind") == "ok" else "",
@@ -366,7 +446,70 @@ def _check_one(store, source, fetcher, snapshots, now):
         )
         _attach_evidence(store, staged["candidate_id"], evidence, now)
         detail["evidence"] = evidence
+        if detail.get("conflict_with"):
+            for cid in [staged["candidate_id"], *detail["conflict_with"]]:
+                other = store.get("candidates", {}).get(cid)
+                if other:
+                    other["monitor_conflict"] = detail["note"]
+        if field_excerpts and classification == "next_cycle":
+            evidence["field_excerpts"] = field_excerpts
+            for field, excerpt in field_excerpts.items():
+                if not any(row.get("field") == field and row.get("excerpt") for row in evidence["affected_fields"]):
+                    evidence["affected_fields"].append({
+                        "field": field,
+                        "prior_approved_value": (approved_offering or {}).get(field) if field != "app.deadlines" else None,
+                        "proposed_value": proposed_offering.get(field) if field != "app.deadlines" else extracted.deadline,
+                        "excerpt": excerpt,
+                    })
 
+    if classification == "pending_update":
+        excerpt = ""
+        if reviewable:
+            from .propose import residual_unexplained
+            leftover = residual_unexplained(reviewable, (approved_program or {}).get("name") or "")
+            excerpt = leftover[0] if leftover else reviewable[:400]
+        item, created = upsert_unresolved(store, {
+            "review_id": f"unres-{source['source_id']}-{(norm_sha or 'none')[:12]}",
+            "kind": "pending_update",
+            "source_id": source["source_id"],
+            "program_id": source["program_id"],
+            "offering_id": source["offering_id"],
+            "official_url": detail["final_url"] or source.get("url"),
+            "snapshot_id": snap_id,
+            "detected_at": now,
+            "note": detail["note"],
+            "excerpt": excerpt,
+            "normalized_sha256": norm_sha,
+        })
+        detail["unresolved_review_id"] = item["review_id"]
+        detail["unresolved_created"] = created
+    elif classification in ("unchanged", "formatting_only") and fetched.get("kind") == "ok":
+        resolve_unresolved(store, source["source_id"], "pending_update", now)
+        approved_fp = None
+        if comparison_program is not None and comparison_offering is not None:
+            approved_fp = material_fingerprint(comparison_program, comparison_offering)
+        detail["contradicted_candidate_ids"] = _contradict_restored(
+            store, source["source_id"], comparison_oid, approved_fp, now,
+        )
+    if detail.get("conflict_with"):
+        upsert_unresolved(store, {
+            "review_id": f"conflict-{comparison_oid}",
+            "kind": "conflict",
+            "source_id": source["source_id"],
+            "program_id": source["program_id"],
+            "offering_id": comparison_oid,
+            "official_url": detail["final_url"] or source.get("url"),
+            "snapshot_id": snap_id,
+            "detected_at": now,
+            "note": detail.get("note") or "official sources disagree",
+            "excerpt": "; ".join(detail.get("conflict_with") or []),
+            "normalized_sha256": norm_sha,
+        })
+
+    detail["fact_checked"] = classification in (
+        "unchanged", "formatting_only", "material_change", "next_cycle",
+        "first_party_cancellation", "cancellation_report",
+    )
     _annotate_observation(store, observation_id, {
         "snapshot_id": snap_id,
         "requested_url": detail["requested_url"],

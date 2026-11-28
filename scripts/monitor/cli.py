@@ -73,18 +73,24 @@ def main(argv=None):
             fetcher = LiveFetcher()
         else:
             fetcher = FixtureFetcher(load_fixture_manifest(args.fixtures))
-        _seed_if_requested(args.workspace, args.seed_fixtures and not args.dry_run)
-        if args.seed_fixtures and args.dry_run and not os.path.exists(store_path(args.workspace)):
-            os.makedirs(os.path.dirname(store_path(args.workspace)), exist_ok=True)
-            save_store(args.workspace, seed_store())
-        store = load_store(args.workspace)
-        snapshots = SnapshotStore(snapshot_root)
-        report = run_monitor(
-            store, sources, fetcher, snapshots,
-            now=args.now, dry_run=args.dry_run,
-            state_root=args.state_root,
-        )
-        if not args.dry_run:
+        if args.dry_run:
+            if args.seed_fixtures and not os.path.exists(store_path(args.workspace)):
+                store = seed_store()
+            else:
+                store = load_store(args.workspace)
+            snapshots = SnapshotStore(snapshot_root)
+            report = run_monitor(
+                store, sources, fetcher, snapshots,
+                now=args.now, dry_run=True, state_root=None,
+            )
+        else:
+            _seed_if_requested(args.workspace, args.seed_fixtures)
+            store = load_store(args.workspace)
+            snapshots = SnapshotStore(snapshot_root)
+            report = run_monitor(
+                store, sources, fetcher, snapshots,
+                now=args.now, dry_run=False, state_root=args.state_root,
+            )
             save_store(args.workspace, store)
         sys.stdout.write(report["text"])
         return 0

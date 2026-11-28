@@ -84,6 +84,8 @@ def export_workbook(store, path=None):
         }.get(cand.get("review_reason"), cand.get("review_reason") or "Review required.")
         if cand.get("status") == "held":
             why = "Previously held. " + why
+        if cand.get("monitor_conflict"):
+            why = "Official sources conflict; do not treat either statement as the only one. " + why
         rec = {
             "candidate_id": cand["candidate_id"],
             "program_id": pid,
