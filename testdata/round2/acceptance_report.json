@@ -1,5 +1,5 @@
 {
-  "passed": 11,
+  "passed": 18,
   "failed": 0,
   "results": [
     {
@@ -59,6 +59,48 @@
     {
       "id": "MVP-10",
       "title": "A stale fingerprint is rejected and a repeated approval does not apply twice",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-11",
+      "title": "A new city and state clear the old street, ZIP, and coordinates",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-12",
+      "title": "An unapproved historical program can produce an approved new cycle",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-13",
+      "title": "A stale source-change row creates no candidate, and a superseded candidate cannot be approved",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-14",
+      "title": "A dry run does not persist the review store, snapshots, or check history",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-15",
+      "title": "Robots rules are respected and the disallowed page is not fetched",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-16",
+      "title": "An unexpected external redirect is not trusted and does not change approved facts",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MVP-17",
+      "title": "Transient failures retry at most twice, and a 403 is not retried",
       "ok": true,
       "detail": ""
     },

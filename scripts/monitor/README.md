@@ -57,7 +57,7 @@ The regex extractor under `scripts/monitor/extract.py` is not part of this path.
 
 An update or a new cycle creates a Round 1 candidate. It is not approved yet. **Review** shows the old material facts beside the proposed ones, including mode, location, dates, grades, pay, and fee. Approve on that sheet is the only approval. Empty Action and empty Decision do nothing.
 
-A resolved row stays resolved until the normalized text changes. A new cycle does not rewrite the historical offering. Fields Ryan leaves blank stay as they were on an update, and stay unknown on a new cycle.
+A resolved row stays resolved until the normalized text changes. While a row is still open, a later change keeps the earlier unresolved lines in that same diff and makes the downloaded row stale. A pending candidate from the older text cannot be approved after that. A new cycle does not rewrite the historical offering, and it does not require the historical offering to be approved first. Fields Ryan leaves blank stay as they were on an update, and stay unknown on a new cycle. A new city and state replace the old location. The old street, ZIP, and coordinates are cleared and are not used for distance.
 
 ## Where state lives
 

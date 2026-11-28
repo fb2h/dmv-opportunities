@@ -123,7 +123,9 @@ def export_workbook(store, path=None):
         ["Private review notes stay on this machine and are not written to git."],
         ["Source changes sheet: choose one Action and fill only the facts you can support."],
         ["Actions: No material change; Update existing opportunity; Add new annual cycle or opportunity; Hold; Report or replace unusable source."],
+        ["Enter a changed city and its state together. A new city clears the old street, ZIP, and coordinates."],
         ["An update creates a candidate. It is not approved until the Review sheet says Approve."],
+        ["If the page changes after you download this file, that row is stale and creates no candidate."],
     ]
     source = [SOURCE_HEADERS]
     for rec in source_rows(store):
@@ -208,6 +210,12 @@ def _apply_row(store, rec, row_number, now, assign_directory_year):
     if cand.get("status") == "held" and decision == "hold":
         return {**base, "status": "already_applied", "reason": "candidate already held; idempotent re-upload", "fact_cells_edited_ignored": fact_cells_edited}
 
+    if cand.get("status") == "superseded":
+        return {
+            **base,
+            "status": "stale",
+            "reason": "stale review row: a later source change superseded this candidate. It was not approved.",
+        }
     if cand.get("status") not in ("pending", "held"):
         return {**base, "status": "stale", "reason": f"candidate is {cand.get('status')}, not outstanding"}
 

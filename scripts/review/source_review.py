@@ -5,10 +5,12 @@ Round 1 candidate. It does not approve that candidate.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from copy import deepcopy
 
-from .facts import format_material_facts
+from .facts import format_material_facts, material_fingerprint
 from .stage import stage_observation
 from .store import approved_facts
 
@@ -31,14 +33,33 @@ SOURCE_HEADERS = [
     "pay",
     "fee",
     "location",
+    "state",
     "mode",
     "summary",
     "Review notes",
+    "item_fingerprint",
 ]
+
+STALE_SOURCE_ROW = (
+    "stale source-change row: the page or the approved facts changed after this workbook was downloaded. "
+    "No candidate was created."
+)
 
 OPERATOR_FIELDS = {
     "Action", "cycle_label", "deadline", "activity_start", "activity_end",
-    "grades", "pay", "fee", "location", "mode", "summary", "Review notes",
+    "grades", "pay", "fee", "location", "state", "mode", "summary", "Review notes",
+}
+
+_OBSOLETE_LOCATION_KEYS = (
+    "addr", "address_line1", "address_line2", "zip", "county",
+    "latitude", "longitude", "geocode", "geocode_precision",
+)
+_STATE_NAMES = {
+    "maryland": "MD",
+    "virginia": "VA",
+    "district of columbia": "DC",
+    "washington dc": "DC",
+    "washington, dc": "DC",
 }
 ACTIONS = {
     "no material change": "no_material_change",
@@ -77,7 +98,9 @@ def source_rows(store):
             "pay": "",
             "fee": "",
             "location": "",
+            "state": "",
             "mode": "",
+            "item_fingerprint": source_item_token(store, item),
             "summary": "",
             "Review notes": "",
         })
@@ -109,6 +132,9 @@ def _apply_one(store, rec, row_number, now):
         return {**base, "status": "error", "reason": "unknown review_id"}
     if item.get("status") not in ("open", "held"):
         return {**base, "status": "stale", "reason": f"review item is {item.get('status')}"}
+    exported = (rec.get("item_fingerprint") or "").strip()
+    if not exported or exported != source_item_token(store, item):
+        return {**base, "status": "stale", "reason": STALE_SOURCE_ROW}
     if not action:
         return {**base, "status": "no_decision", "reason": "empty Action is not a resolution"}
     if action == "hold":
@@ -133,20 +159,22 @@ def _apply_one(store, rec, row_number, now):
         return {**base, "status": "error", "reason": "a new cycle needs a cycle label"}
     if action == "update" and not fields:
         return {**base, "status": "error", "reason": "enter at least one fact, or choose No material change"}
-    program, offering = approved_facts(store, item["offering_id"])
-    if not program or not offering:
-        return {**base, "status": "error", "reason": "no approved offering to update; the monitor did not invent one"}
     if action == "add":
+        program = _known_program(store, item)
+        if not program:
+            return {**base, "status": "error", "reason": "no program record for this source; the monitor did not invent one"}
         new_oid = _new_id(program["pid"], fields["cycle_label"])
         proposed_offering = _blank_offering(new_oid, fields)
         outcome = "next_cycle"
         proposed_offering_id = new_oid
     else:
+        program, offering = approved_facts(store, item["offering_id"])
+        if not program or not offering:
+            return {**base, "status": "error", "reason": "no approved offering to update; the monitor did not invent one"}
         proposed_offering = _update_offering(offering, fields)
         outcome = None
         proposed_offering_id = None
     proposed_program = deepcopy(program)
-    proposed_program.pop("evidence", None)
     observation = {
         "observation_id": f"obs-operator-{review_id}",
         "program_id": item["program_id"],
@@ -185,6 +213,29 @@ def _find(store, review_id):
     return None
 
 
+def source_item_token(store, item):
+    """Fingerprint of this queue row and the approved facts it was compared with."""
+    program, offering = approved_facts(store, item.get("offering_id"))
+    baseline = material_fingerprint(program, offering) if program and offering else ""
+    payload = {
+        "review_id": item.get("review_id") or "",
+        "sha": item.get("normalized_sha256") or "",
+        "version": int(item.get("content_version") or 1),
+        "status": item.get("status") or "",
+        "baseline": baseline,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _known_program(store, item):
+    program = (store.get("programs") or {}).get(item.get("program_id"))
+    if program:
+        return deepcopy(program)
+    approved_program, _offering = approved_facts(store, item.get("offering_id"))
+    return deepcopy(approved_program) if approved_program else None
+
+
 def _fields(rec):
     fields = {}
     cycle = (rec.get("cycle_label") or "").strip()
@@ -218,10 +269,17 @@ def _fields(rec):
     if fee:
         fields["fee"] = _fee(fee)
     location = (rec.get("location") or "").strip()
+    state = (rec.get("state") or "").strip()
+    if location and not state and "," in location:
+        city, maybe = [part.strip() for part in location.rsplit(",", 1)]
+        if re.fullmatch(r"[A-Za-z]{2}", maybe):
+            location, state = city, maybe
     if location:
         if len(location) > 80:
             raise ValueError("location is too long")
         fields["location"] = location
+    if state:
+        fields["state"] = _state(state)
     mode = (rec.get("mode") or "").strip().lower().replace("-", " ")
     if mode:
         mapped = {"in person": "in_person", "in_person": "in_person", "virtual": "virtual", "online": "virtual", "hybrid": "hybrid"}.get(mode)
@@ -234,6 +292,15 @@ def _fields(rec):
             raise ValueError("summary is too long")
         fields["summary"] = summary
     return fields
+
+
+def _state(text):
+    name = re.sub(r"\s+", " ", text.strip().lower())
+    if name in _STATE_NAMES:
+        return _STATE_NAMES[name]
+    if re.fullmatch(r"[A-Za-z]{2}", text.strip()):
+        return text.strip().upper()
+    raise ValueError("state must be a 2-letter code, entered with the city")
 
 
 def _pay(text):
@@ -307,35 +374,70 @@ def _apply_common(offering, fields, new):
             sched["end"] = _datefact(fields["activity_end"], fields["activity_end"])
         offering["sched"] = sched
     if fields.get("pay"):
-        pay = fields["pay"]
-        if pay["status"] == "none":
-            offering["comp"] = {"status": "none", "raw": pay["raw"]}
-        elif pay.get("unit") == "hour":
-            offering["comp"] = {
-                "status": "provided",
-                "items": [{"kind": "wage", "min": pay["min"], "unit": "hour", "raw": pay["raw"]}],
-            }
-        else:
-            offering["comp"] = {
-                "status": "provided",
-                "items": [{"kind": "stipend", "amount": pay["amount"], "raw": pay["raw"]}],
-            }
+        offering["comp"] = _comp_record(fields["pay"])
     if fields.get("fee"):
-        fee = {} if new else deepcopy(offering.get("fee") or {})
-        fee["status"] = fields["fee"]["status"]
-        fee["raw"] = fields["fee"]["raw"]
-        if "amount" in fields["fee"]:
-            fee["amount"] = fields["fee"]["amount"]
-        elif new:
-            fee.pop("amount", None)
-        offering["fee"] = fee
-    if fields.get("location"):
-        if new or not offering.get("loc"):
-            offering["loc"] = [{"city": fields["location"], "kind": "activity_site"}]
-        else:
-            loc = deepcopy(offering["loc"])
-            loc[0]["city"] = fields["location"]
-            offering["loc"] = loc
+        offering["fee"] = _fee_record(fields["fee"])
+    if fields.get("location") or fields.get("state"):
+        _apply_location(offering, fields, new)
+
+
+def _comp_record(pay):
+    """One coherent pay record. An explicit wage or stipend replaces the old pay block."""
+    if pay["status"] == "none":
+        return {"status": "none", "raw": pay["raw"]}
+    if pay.get("unit") == "hour":
+        amount = {"min": pay["min"], "max": pay["min"], "unit": "hour", "raw": pay["raw"]}
+        return {
+            "status": "provided",
+            "items": [{"kind": "wage", "amount": amount, "min": pay["min"], "unit": "hour", "raw": pay["raw"]}],
+        }
+    amount = {"min": pay["amount"], "max": pay["amount"], "unit": "total", "raw": pay["raw"]}
+    return {
+        "status": "provided",
+        "guaranteed": True,
+        "items": [{"kind": "stipend", "amount": amount, "guaranteed": True, "raw": pay["raw"]}],
+    }
+
+
+def _fee_record(fee):
+    """One coherent fee record. none and required do not keep the other shape."""
+    if fee["status"] == "none":
+        return {"status": "none", "raw": fee["raw"]}
+    amount = {"min": fee["amount"], "max": fee["amount"], "unit": "total", "raw": fee["raw"]}
+    return {
+        "status": "required",
+        "raw": fee["raw"],
+        "items": [{"kind": "other", "mandatory": True, "amount": amount, "raw": fee["raw"]}],
+    }
+
+
+def _apply_location(offering, fields, new):
+    city = fields.get("location")
+    state = fields.get("state")
+    if new or not offering.get("loc"):
+        loc = {"kind": "activity_site"}
+        if city:
+            loc["city"] = city
+        if state:
+            loc["state"] = state
+        offering["loc"] = [loc]
+        return
+    current = deepcopy(offering["loc"][0])
+    city_changed = bool(city) and city.casefold() != (current.get("city") or "").casefold()
+    state_changed = bool(state) and state.casefold() != (current.get("state") or "").casefold()
+    state_now_unknown = bool(city_changed and not state and current.get("state"))
+    if city_changed or state_changed or state_now_unknown:
+        for key in _OBSOLETE_LOCATION_KEYS:
+            current.pop(key, None)
+        if state_now_unknown:
+            current.pop("state", None)
+    if city:
+        current["city"] = city
+    if state:
+        current["state"] = state
+    current["kind"] = current.get("kind") or "activity_site"
+    rest = deepcopy(offering["loc"][1:])
+    offering["loc"] = [current] + rest
 
 
 def _new_id(program_id, cycle_label):

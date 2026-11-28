@@ -5,19 +5,20 @@ Retired in Round 2.2 because the monitor no longer creates factual candidates
 from regex extraction. Those checks required the old extractor to invent a
 deadline, grade, pay, cancellation, or next cycle. The operator now reads the
 text diff and types any facts. The retired ids are R2-02, R2-03, R2-07 through
-R2-15, and R2-18 through R2-40, plus the old R2-POLICY extractor/robots cases.
-Safety that still matters is covered below: no duplicate queue rows, no
-overwrite from a failed fetch, historical offerings stay put, the approval
-sheet shows every material field, stale fingerprints are rejected, and an
-approved offering stays in the test catalog after its end date.
+R2-15, and R2-18 through R2-40. The regex half of R2-POLICY was not restored.
+Dry-run, robots, unexpected redirects, and bounded retries are restored below
+because they protect retrieval, not fact extraction.
 """
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import re
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
@@ -25,14 +26,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from monitor.fetch import FixtureFetcher
+from monitor.cli import main as monitor_main
+from monitor.fetch import FixtureFetcher, LiveFetcher, MAX_RETRIES, USER_AGENT, robots_disallows
 from monitor.run import run_monitor
 from monitor.snapshots import SnapshotStore
-from review.catalog import build_catalog_document
+from review.catalog import build_catalog_document, cost_value, pay_value, public_location
 from review.fixtures import HARBOR_OID_2526, HARBOR_PID, RIVER_OID, RIVER_PID, seed_store
-from review.store import approved_facts
+from review.store import approved_facts, store_path
 from review.workbook import export_workbook, import_workbook, set_decisions, set_source_fields
-from review.xlsxutil import read_xlsx
+from review.xlsxutil import read_xlsx, write_xlsx
 
 CATALOG = ROOT / "site" / "data" / "catalog.json"
 CATALOG_SHA = "ac94514accac4774bf33f109d8e8a80da52f512e78284d626e6591835247f1cb"
@@ -141,6 +143,13 @@ class Runner:
         self.mvp_08_diffs_visible()
         self.mvp_09_remains_after_end()
         self.mvp_10_stale_and_repeat()
+        self.mvp_11_location()
+        self.mvp_12_unapproved_history()
+        self.mvp_13_stale_source_row()
+        self.mvp_14_dry_run()
+        self.mvp_15_robots()
+        self.mvp_16_redirect()
+        self.mvp_17_retries()
         self.mvp_freeze()
         self.demo = self.demonstrate()
         passed = sum(1 for item in self.results if item["ok"])
@@ -152,9 +161,6 @@ class Runner:
             json.dumps({"passed": passed, "failed": failed, "results": self.results}, indent=2) + "\n",
             encoding="utf-8",
         )
-        artifacts = Path("/opt/cursor/artifacts")
-        if artifacts.is_dir():
-            (artifacts / "round2_2_demo.txt").write_text("\n".join(self.demo).rstrip() + "\n", encoding="utf-8")
         return failed == 0
 
     def mvp_01_unchanged(self):
@@ -232,6 +238,7 @@ class Runner:
             "pay": "18/hour",
             "fee": "40",
             "location": "Alexandria",
+            "state": "VA",
             "mode": "virtual",
             "summary": "Paid summer internship. Applications due April 1, 2026.",
             "Review notes": "Ryan typed the facts shown on the page",
@@ -248,11 +255,19 @@ class Runner:
         store, _notes, approved = import_workbook(store, approved_book, now="2026-06-05T00:00:00Z")
         offering = approved_facts(store, RIVER_OID)[1]
         deadline = offering["app"]["deadlines"][0]["date"]
+        loc = (offering.get("loc") or [{}])[0]
         ok = (
             not missing
             and approved[0]["status"] == "accepted"
             and deadline == "2026-04-01"
             and offering.get("mode") == "virtual"
+            and loc.get("city") == "Alexandria"
+            and loc.get("state") == "VA"
+            and "addr" not in loc
+            and "zip" not in loc
+            and "latitude" not in loc
+            and pay_value(offering.get("comp")) == "with_pay"
+            and cost_value(offering.get("fee")) == "program_fee"
             and revision_record(store, old_revision)["record"]["offering"]["app"]["deadlines"][0]["date"] == "2026-03-15"
         )
         self.check("MVP-05", "Ryan can enter a factual update and approve that exact revision", ok, f"missing={missing} deadline={deadline}")
@@ -384,6 +399,265 @@ class Runner:
             f"stale={stale[0]['status']} second={second[0]['status']}",
         )
 
+    def mvp_11_location(self):
+        store, workbook, review_id = self._changed_river("m11")
+        edited = set_source_fields(workbook, {review_id: {
+            "Action": "Update existing opportunity",
+            "location": "Alexandria",
+            "state": "VA",
+        }})
+        store, _notes, results = import_workbook(store, edited, now="2026-06-04T00:00:00Z")
+        created = next(item for item in results if item.get("status") == "candidate_created")
+        row = read_xlsx(export_workbook(store)[0])["Review"][0]
+        proposed = revision_record(store, store["candidates"][created["candidate_id"]]["proposed_revision_id"])["record"]["offering"]
+        loc = proposed["loc"][0]
+        published = public_location(loc)
+        old = row["old_material_facts"]
+        new = row["proposed_material_facts"]
+        ok = (
+            loc.get("city") == "Alexandria"
+            and loc.get("state") == "VA"
+            and "addr" not in loc
+            and "zip" not in loc
+            and "latitude" not in loc
+            and "longitude" not in loc
+            and published["distance_eligible"] is False
+            and published["latitude"] is None
+            and "20710" in old
+            and "38.939" in old
+            and "Alexandria" in new
+            and "VA" in new
+            and "20710" not in new
+            and "38.939" not in new
+        )
+        self.check("MVP-11", "A new city and state clear the old street, ZIP, and coordinates", ok, json.dumps(loc))
+
+    def mvp_12_unapproved_history(self):
+        store = seed_store()
+        historical = deepcopy(store["offerings"][HARBOR_OID_2526])
+        del store["approved"][HARBOR_OID_2526]
+        snaps = snap(self.tmp, "m12")
+        lines = ["Announcing the 2026-2027 school year.", "Applications due August 1, 2026."]
+        run(store, HARBOR, html_page(HARBOR_URL, lines, "Harbor Museum Teen Docents"), snaps, "2026-07-02T00:00:00Z")
+        review_id = open_items(store)[0]["review_id"]
+        edited = set_source_fields(export_workbook(store)[0], {review_id: {
+            "Action": "Add new annual cycle or opportunity",
+            "cycle_label": "2026-2027 school year",
+            "deadline": "2026-08-01",
+        }})
+        store, _notes, results = import_workbook(store, edited, now="2026-07-03T00:00:00Z")
+        created = next(item for item in results if item.get("status") == "candidate_created")
+        cand = store["candidates"][created["candidate_id"]]
+        proposed = revision_record(store, cand["proposed_revision_id"])["record"]["offering"]
+        approved_book = set_decisions(export_workbook(store)[0], {cand["candidate_id"]: {"Decision": "Approve", "Review notes": "new cycle"}})
+        store, _notes, approved = import_workbook(store, approved_book, now="2026-07-04T00:00:00Z")
+        catalog, _skipped = build_catalog_document(store, date(2026, 9, 1), "2026-09-01T00:00:00Z", release_id="hist")
+        listed = []
+        for program in catalog["programs"]:
+            for offering in program["offerings"]:
+                listed.append(offering.get("offering_id"))
+        kept = store["offerings"][HARBOR_OID_2526]
+        blob = json.dumps(proposed)
+        ok = (
+            approved[0]["status"] == "accepted"
+            and HARBOR_OID_2526 not in store["approved"]
+            and HARBOR_OID_2526 not in store["memberships"]
+            and HARBOR_OID_2526 not in listed
+            and cand["offering_id"] in store["approved"]
+            and cand["offering_id"] in store["memberships"]
+            and cand["offering_id"] in listed
+            and kept.get("cycle_label") == historical.get("cycle_label")
+            and "unpaid" not in blob.lower()
+            and "Baltimore" not in blob
+            and proposed["app"]["deadlines"][0]["date"] == "2026-08-01"
+            and cand["program_id"] == HARBOR_PID
+            and store["programs"][HARBOR_PID]["name"] == "Harbor Museum Teen Docents"
+        )
+        self.check("MVP-12", "An unapproved historical program can produce an approved new cycle", ok, cand.get("offering_id"))
+
+    def mvp_13_stale_source_row(self):
+        store = seed_store()
+        snaps = snap(self.tmp, "m13")
+        run(store, RIVER, html_page(RIVER_URL, RIVER_LINES), snaps, "2026-06-01T00:00:00Z")
+        run(store, HARBOR, html_page(HARBOR_URL, ["Teen docents."], "Harbor Museum Teen Docents"), snaps, "2026-06-01T00:00:00Z")
+        downloaded = export_workbook(store)[0]
+        river_id = next(item["review_id"] for item in open_items(store) if item["source_id"] == "river-official")
+        harbor_id = next(item["review_id"] for item in open_items(store) if item["source_id"] == "harbor-official")
+        later = RIVER_LINES + ["Applications due April 1, 2026."]
+        run(store, RIVER, html_page(RIVER_URL, later), snaps, "2026-06-02T00:00:00Z")
+        stale_book = set_source_fields(downloaded, {
+            river_id: {"Action": "Update existing opportunity", "deadline": "2026-04-01"},
+            harbor_id: {"Action": "No material change"},
+        })
+        before = len(store["candidates"])
+        store, _notes, results = import_workbook(store, stale_book, now="2026-06-02T01:00:00Z")
+        river_result = next(item for item in results if item.get("review_id") == river_id)
+        harbor_result = next(item for item in results if item.get("review_id") == harbor_id)
+        accumulated = next(item for item in open_items(store) if item["source_id"] == "river-official")
+        # A candidate from the first text must not stay approvable after the later change.
+        fresh = set_source_fields(export_workbook(store)[0], {accumulated["review_id"]: {
+            "Action": "Update existing opportunity", "deadline": "2026-04-01",
+        }})
+        store, _notes, created_rows = import_workbook(store, fresh, now="2026-06-02T02:00:00Z")
+        created = next(item for item in created_rows if item.get("status") == "candidate_created")
+        approval = export_workbook(store)[0]
+        run(store, RIVER, html_page(RIVER_URL, later + ["Pay: $18/hour"]), snaps, "2026-06-03T00:00:00Z")
+        store, _notes, denied = import_workbook(
+            store,
+            set_decisions(approval, {created["candidate_id"]: {"Decision": "Approve", "Review notes": "too late"}}),
+            now="2026-06-03T01:00:00Z",
+        )
+        ok = (
+            river_result["status"] == "stale"
+            and "No candidate was created" in river_result["reason"]
+            and harbor_result["status"] == "resolved"
+            and len(store["candidates"]) == before + 1
+            and "April 1, 2026" in accumulated["added_text"]
+            and denied[0]["status"] == "stale"
+            and "superseded" in denied[0]["reason"]
+            and approved_facts(store, RIVER_OID)[1]["app"]["deadlines"][0]["date"] == "2026-03-15"
+        )
+        self.check(
+            "MVP-13",
+            "A stale source-change row creates no candidate, and a superseded candidate cannot be approved",
+            ok,
+            f"river={river_result['status']} harbor={harbor_result['status']} approve={denied[0]['status']} {denied[0]['reason']}",
+        )
+
+    def mvp_14_dry_run(self):
+        store = seed_store()
+        before = deepcopy(store)
+        snaps = snap(self.tmp, "m14")
+        report = run_monitor(store, [RIVER], FixtureFetcher(html_page(RIVER_URL, RIVER_LINES)), snaps, now="2026-06-01T00:00:00Z", dry_run=True)
+        ws = Path(self.tmp) / "dry-ws"
+        state = Path(self.tmp) / "dry-state"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = monitor_main([
+                "--workspace", str(ws),
+                "--state-root", str(state),
+                "--inventory", str(ROOT / "testdata" / "round2" / "inventory.json"),
+                "--fixtures", str(ROOT / "testdata" / "round2" / "fixtures" / "manifest.json"),
+                "--source", "river-official",
+                "--seed-fixtures",
+                "--dry-run",
+                "--now", "2026-06-01T00:00:00Z",
+                "--repo-root", str(ROOT),
+            ])
+        written = [p for p in state.rglob("*") if p.is_file()] if state.exists() else []
+        ok = (
+            report["dry_run"] is True
+            and store == before
+            and code == 0
+            and not os.path.exists(store_path(str(ws)))
+            and written == []
+        )
+        self.check("MVP-14", "A dry run does not persist the review store, snapshots, or check history", ok, f"code={code} files={written}")
+
+    def mvp_15_robots(self):
+        robots = "User-agent: *\nDisallow: /private\n\nUser-agent: DMVOpportunitiesMonitor\nDisallow: /secret\n"
+        agent = USER_AGENT
+        other = robots_disallows(robots, "/private", "SomeOtherBot/1")
+        ours_private = robots_disallows(robots, "/private", agent)
+        ours_secret = robots_disallows(robots, "/secret", agent)
+
+        class RobotsProbe(LiveFetcher):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def _get(self, url, timeout):
+                self.calls.append(url)
+                if url.endswith("/robots.txt"):
+                    return 200, {}, robots.encode(), None
+                return 200, {"content-type": "text/html"}, b"<html><body><main><p>secret</p></main></body></html>", None
+
+        probe = RobotsProbe()
+        fetched = probe.fetch({"url": "https://example.test/secret", "allowed_hosts": ["example.test"]})
+        ok = (
+            other is True
+            and ours_private is False
+            and ours_secret is True
+            and fetched["error"] == "robots_disallow"
+            and all(url.endswith("/robots.txt") for url in probe.calls)
+        )
+        self.check("MVP-15", "Robots rules are respected and the disallowed page is not fetched", ok, fetched.get("reason"))
+
+    def mvp_16_redirect(self):
+        store = seed_store()
+        before = deepcopy(approved_facts(store, RIVER_OID)[1])
+        pages = {RIVER_URL: {"status": 302, "location": "https://evil.example/river"}}
+        snaps = snap(self.tmp, "m16")
+        report = run(store, RIVER, pages, snaps, "2026-06-01T00:00:00Z")
+        after = approved_facts(store, RIVER_OID)[1]
+        ok = (
+            one(report)["classification"] == "unsupported"
+            and "redirect" in (one(report).get("note") or "").lower()
+            and after == before
+            and not store["candidates"]
+        )
+        self.check("MVP-16", "An unexpected external redirect is not trusted and does not change approved facts", ok, one(report).get("note"))
+
+    def mvp_17_retries(self):
+        import http.client
+        import socket
+
+        class AllowedRobots:
+            status = 200
+
+            def getheaders(self):
+                return []
+
+            def read(self, _n):
+                return b"User-agent: *\nDisallow:\n"
+
+        class Denied:
+            status = 403
+
+            def getheaders(self):
+                return []
+
+            def read(self, _n):
+                return b""
+
+        def install(make_page):
+            page_calls = []
+
+            class Conn:
+                def __init__(self, host, port=None, timeout=None):
+                    self.path = "/"
+
+                def request(self, method, path, headers=None):
+                    self.path = path
+                    if not str(path).startswith("/robots.txt"):
+                        page_calls.append(path)
+                        made = make_page()
+                        if isinstance(made, BaseException):
+                            raise made
+
+                def getresponse(self):
+                    if str(self.path).startswith("/robots.txt"):
+                        return AllowedRobots()
+                    return Denied()
+
+                def close(self):
+                    return None
+
+            return Conn, page_calls
+
+        original = http.client.HTTPSConnection
+        timeout_conn, timeouts = install(lambda: socket.timeout("timed out"))
+        denied_conn, blocked = install(lambda: None)
+        try:
+            http.client.HTTPSConnection = timeout_conn
+            LiveFetcher().fetch({"url": "https://example.test/river-lab", "allowed_hosts": ["example.test"]})
+            http.client.HTTPSConnection = denied_conn
+            LiveFetcher().fetch({"url": "https://example.test/blocked", "allowed_hosts": ["example.test"]})
+        finally:
+            http.client.HTTPSConnection = original
+        ok = MAX_RETRIES == 2 and len(timeouts) == MAX_RETRIES + 1 and len(blocked) == 1
+        self.check("MVP-17", "Transient failures retry at most twice, and a 403 is not retried", ok, f"timeouts={len(timeouts)} blocked={len(blocked)}")
+
     def mvp_freeze(self):
         problems = []
         if hashlib.sha256(CATALOG.read_bytes()).hexdigest() != CATALOG_SHA:
@@ -412,123 +686,129 @@ class Runner:
         import_workbook(store, edited, now=now)
 
     def demonstrate(self):
-        """Offline stand-in for a small pilot subset plus the River Lab fixture."""
+        """Five acceptance scenarios on isolated fixtures. No network."""
         from review.workspace import init_isolated_workspace
         from review.publish import publish_test_catalog
+        from review.source_review import STALE_SOURCE_ROW
 
-        nist = {
-            "source_id": "nist-ship", "program_id": "nist-ship", "offering_id": "nist-ship-2026",
-            "url": "https://example.test/nist-ship", "allowed_hosts": ["example.test"],
-            "source_authority": "first_party", "title": "NIST Summer High School Intern Program",
-        }
-        aquarium = {
-            "source_id": "national-aquarium", "program_id": "national-aquarium", "offering_id": "aquarium-2026",
-            "url": "https://example.test/aquarium", "allowed_hosts": ["example.test"],
-            "source_authority": "first_party", "title": "National Aquarium Youth Exhibit Guide",
-        }
-        pdf_source = {
-            "source_id": "frederick-work-ready", "program_id": "frederick-work-ready", "offering_id": "frederick-work-ready-pdf",
-            "url": "https://example.test/frederick-work-ready.pdf", "allowed_hosts": ["example.test"],
-            "source_authority": "first_party", "title": "Frederick Work Ready",
-        }
-        # These three use example.test on purpose. They stand in for pilot sources
-        # and are not live fetches. River Lab is the approved fixture Ryan edits.
-        sources = [RIVER, nist, aquarium, pdf_source]
-        pages_a = {}
-        pages_a.update(html_page(RIVER_URL, RIVER_LINES))
-        pages_a.update(html_page(nist["url"], ["Summer High School Intern Program.", "Applications are closed for this season."], nist["title"]))
-        pages_a.update(html_page(aquarium["url"], ["Youth exhibit guides.", "Applications due March 1, 2026."], aquarium["title"]))
-        pages_a[pdf_source["url"]] = {"status": 200, "body": b"%PDF-1.4\nFrederick Work Ready\n", "content_type": "application/pdf"}
-        pages_b = {}
-        pages_b.update(html_page(RIVER_URL, RIVER_CHANGED))
-        pages_b.update(html_page(nist["url"], ["Summer High School Intern Program.", "Applications are closed for this season."], nist["title"]))
-        pages_b.update(html_page(aquarium["url"], ["Youth exhibit guides.", "Applications due March 1, 2027."], aquarium["title"]))
-        pages_b[pdf_source["url"]] = pages_a[pdf_source["url"]]
+        lines = ["Round 2 final acceptance demo. Isolated fixtures. No network."]
 
-        store = seed_store()
-        snaps = snap(self.tmp, "demo")
-        lines = ["Round 2.2 operator demo. Isolated fixtures. No network."]
-        lines.append("Subset: River Lab fixture, NIST SHIP HTML, National Aquarium HTML, Frederick Work Ready PDF.")
-        first = run_monitor(store, sources, FixtureFetcher(pages_a), snaps, now="2026-06-01T00:00:00Z")
-        lines.append("")
-        lines.append("First check (baseline pages):")
-        lines.append(first["text"].rstrip())
-        book = export_workbook(store)[0]
-        updates = {item["review_id"]: {"Action": "No material change"} for item in open_items(store) if item.get("kind") == "text"}
-        import_workbook(store, set_source_fields(book, updates), now="2026-06-01T01:00:00Z")
-
-        second = run_monitor(store, sources, FixtureFetcher(pages_b), snaps, now="2026-06-03T00:00:00Z")
-        river = next(item for item in second["sources"] if item["source_id"] == "river-official")
-        lines.append("")
-        lines.append("Second check, after the River Lab and Aquarium sentences changed:")
-        lines.append(second["text"].rstrip())
-        downloaded = export_workbook(store)[0]
-        river_row = next(item for item in open_items(store) if item["source_id"] == "river-official")
-        filled = set_source_fields(downloaded, {river_row["review_id"]: {
+        # 1. Coherent location update.
+        store, workbook, review_id = self._changed_river("demo-loc")
+        filled = set_source_fields(workbook, {review_id: {
             "Action": "Update existing opportunity",
-            "deadline": "2026-04-01",
-            "activity_end": "2026-08-15",
-            "grades": "9, 10, 11, 12",
-            "pay": "18/hour",
-            "fee": "40",
             "location": "Alexandria",
-            "mode": "virtual",
-            "summary": "Paid summer internship. Applications due April 1, 2026.",
-            "Review notes": "Ryan typed only the facts on the page",
+            "state": "VA",
         }})
         store, _notes, uploaded = import_workbook(store, filled, now="2026-06-04T00:00:00Z")
         created = next(item for item in uploaded if item.get("status") == "candidate_created")
-        review = read_xlsx(export_workbook(store)[0])["Review"][0]
+        review_book = export_workbook(store)[0]
+        review = read_xlsx(review_book)["Review"][0]
+        loc = revision_record(store, store["candidates"][created["candidate_id"]]["proposed_revision_id"])["record"]["offering"]["loc"][0]
         lines.append("")
-        lines.append("Workbook uploaded. Candidate is not approved yet.")
-        lines.append(f"upload status: {created['status']}")
+        lines.append("1. Location update")
         lines.append(f"candidate: {created['candidate_id']}")
-        lines.append("old material facts:")
+        lines.append("old location facts:")
         lines.append(review["old_material_facts"])
-        lines.append("proposed material facts:")
+        lines.append("proposed location facts:")
         lines.append(review["proposed_material_facts"])
-        approved_book = set_decisions(export_workbook(store)[0], {created["candidate_id"]: {"Decision": "Approve", "Review notes": "approved"}})
-        store, _notes, approved = import_workbook(store, approved_book, now="2026-06-05T00:00:00Z")
-        deadline = approved_facts(store, RIVER_OID)[1]["app"]["deadlines"][0]["date"]
-        lines.append("")
-        lines.append(f"Review sheet approval: {approved[0]['status']} ({approved[0]['reason']})")
-        lines.append(f"approved deadline: {deadline}")
+        lines.append(f"proposed city/state: {loc.get('city')}, {loc.get('state')}")
+        lines.append(f"obsolete street/ZIP/coordinates kept: {any(k in loc for k in ('addr', 'zip', 'latitude', 'longitude'))}")
+        lines.append(f"distance_eligible: {public_location(loc)['distance_eligible']}")
 
-        ws = Path(self.tmp) / "demo-ws"
-        init_isolated_workspace(str(ws), store, branch="review-r22")
-        published = publish_test_catalog(str(ws), today="2026-06-20")
-        catalog = json.loads(Path(published["output"]).read_text(encoding="utf-8"))
-        listed = None
-        for program in catalog["programs"]:
-            for offering in program["offerings"]:
-                if offering.get("offering_id") == RIVER_OID:
-                    listed = offering
+        # 2. Unapproved historical program -> new cycle.
+        hist = seed_store()
+        del hist["approved"][HARBOR_OID_2526]
+        snaps = snap(self.tmp, "demo-hist")
+        run(hist, HARBOR, html_page(HARBOR_URL, ["Announcing the 2026-2027 school year.", "Applications due August 1, 2026."], "Harbor Museum Teen Docents"), snaps, "2026-07-02T00:00:00Z")
+        hid = open_items(hist)[0]["review_id"]
+        hist, _notes, hist_rows = import_workbook(hist, set_source_fields(export_workbook(hist)[0], {hid: {
+            "Action": "Add new annual cycle or opportunity",
+            "cycle_label": "2026-2027 school year",
+            "deadline": "2026-08-01",
+        }}), now="2026-07-03T00:00:00Z")
+        hcand = hist["candidates"][next(item["candidate_id"] for item in hist_rows if item.get("status") == "candidate_created")]
+        hist, _notes, happroved = import_workbook(hist, set_decisions(export_workbook(hist)[0], {hcand["candidate_id"]: {"Decision": "Approve", "Review notes": "new cycle"}}), now="2026-07-04T00:00:00Z")
+        hcatalog, _skipped = build_catalog_document(hist, date(2026, 9, 1), "2026-09-01T00:00:00Z", release_id="demo-hist")
+        hlisted = [off.get("offering_id") for program in hcatalog["programs"] for off in program["offerings"]]
         lines.append("")
-        lines.append(f"test catalog published: {published.get('ok')} release={published.get('release_id')}")
-        lines.append(f"catalog offering: {None if not listed else listed.get('offering_id')}")
-        lines.append(f"catalog primary deadline: {None if not listed else listed.get('primary_deadline')}")
-        lines.append(f"catalog path: {published.get('output')}")
+        lines.append("2. New cycle from an unapproved historical program")
+        lines.append(f"historical offering still approved: {HARBOR_OID_2526 in hist['approved']}")
+        lines.append(f"historical offering in the test catalog: {HARBOR_OID_2526 in hlisted}")
+        lines.append(f"historical cycle: {hist['offerings'][HARBOR_OID_2526].get('cycle_label')}")
+        lines.append(f"new offering: {hcand['offering_id']}")
+        lines.append(f"new offering approved and in catalog: {hcand['offering_id'] in hist['approved'] and hcand['offering_id'] in hlisted}")
+        lines.append(f"approval: {happroved[0]['status']}")
 
-        repeat = run_monitor(store, sources, FixtureFetcher(pages_b), snaps, now="2026-06-06T00:00:00Z")
+        # 3. Stale source-change row.
+        stale_store = seed_store()
+        snaps = snap(self.tmp, "demo-stale")
+        run(stale_store, RIVER, html_page(RIVER_URL, RIVER_LINES), snaps, "2026-06-01T00:00:00Z")
+        old_book = export_workbook(stale_store)[0]
+        old_id = open_items(stale_store)[0]["review_id"]
+        run(stale_store, RIVER, html_page(RIVER_URL, RIVER_LINES + ["Applications due April 1, 2026."]), snaps, "2026-06-02T00:00:00Z")
+        stale_filled = set_source_fields(old_book, {old_id: {"Action": "Update existing opportunity", "deadline": "2026-04-01"}})
+        _store, _notes, stale_results = import_workbook(stale_store, stale_filled, now="2026-06-02T01:00:00Z")
+        stale_row = stale_results[0]
         lines.append("")
-        lines.append("Repeat check of the same pages. No new review work:")
+        lines.append("3. Stale source-change row")
+        lines.append(f"status: {stale_row['status']}")
+        lines.append(f"message: {stale_row['reason']}")
+        lines.append(f"candidates created: {len(stale_store['candidates'])}")
+
+        # 4. Unchanged page.
+        repeat = run(stale_store, RIVER, html_page(RIVER_URL, RIVER_LINES + ["Applications due April 1, 2026."]), snaps, "2026-06-03T00:00:00Z")
+        lines.append("")
+        lines.append("4. Repeat of the same page")
         lines.append(repeat["text"].rstrip())
-        lines.append(f"open review items after repeat: {len(open_items(store))} (the Aquarium change Ryan has not decided, and the unread PDF; neither was duplicated)")
-        lines.append(f"river classification: {next(item['classification'] for item in repeat['sources'] if item['source_id'] == 'river-official')}")
-        lines.append(f"new review items this run: {repeat['counts']['new_items']}")
+        lines.append(f"new review items: {repeat['counts']['new_items']}")
+
+        # 5. Round 1 safeguards on the location candidate.
+        empty = set_decisions(review_book, {created["candidate_id"]: {"Decision": "", "Review notes": ""}})
+        store, _notes, empty_result = import_workbook(store, empty, now="2026-06-04T01:00:00Z")
+        tampered = deepcopy(read_xlsx(review_book)["Review"][0])
+        tampered["candidate_fingerprint"] = "0" * 64
+        tampered["Decision"] = "Approve"
+        from review.workbook import rewrite_review_rows
+        _store, _notes, tamper_result = import_workbook(store, rewrite_review_rows([tampered]), now="2026-06-04T02:00:00Z")
+        good = set_decisions(review_book, {created["candidate_id"]: {"Decision": "Approve", "Review notes": "approved"}})
+        store, _notes, approved = import_workbook(store, good, now="2026-06-05T00:00:00Z")
+        ws = Path(self.tmp) / "demo-final-ws"
+        init_isolated_workspace(str(ws), store, branch="review-final")
+        published = publish_test_catalog(str(ws), today="2026-06-20")
+        lines.append("")
+        lines.append("5. Round 1 approval and publication safeguards")
+        lines.append(f"empty Decision: {empty_result[0]['status']} ({empty_result[0]['reason']})")
+        lines.append(f"edited fingerprint: {tamper_result[0]['status']} ({tamper_result[0]['reason']})")
+        lines.append(f"exact approval: {approved[0]['status']} ({approved[0]['reason']})")
+        lines.append(f"approved city: {approved_facts(store, RIVER_OID)[1]['loc'][0].get('city')}")
+        lines.append(f"test catalog published: {published.get('ok')} offering_count={published.get('offering_count')}")
+        lines.append(f"production catalog sha unchanged: {hashlib.sha256(CATALOG.read_bytes()).hexdigest() == CATALOG_SHA}")
+
         text = "\n".join(lines).rstrip() + "\n"
         print(text)
+        source_rows = read_xlsx(stale_filled).get("Source changes") or []
+        artifact_book = write_xlsx([
+            ("Review", [list(read_xlsx(review_book)["Review"][0].keys())] + [list(read_xlsx(review_book)["Review"][0].values())]),
+            ("Source changes", [list(source_rows[0].keys())] + [list(row.values()) for row in source_rows] if source_rows else [["review_id"]]),
+            ("Results", [["check", "message"], ["stale source-change row", stale_row["reason"]], ["expected", STALE_SOURCE_ROW]]),
+        ])
         artifacts = Path("/opt/cursor/artifacts")
         if artifacts.is_dir():
-            (artifacts / "round2_2_sample_review.xlsx").write_bytes(filled)
-            (artifacts / "round2_2_demo.txt").write_text(text, encoding="utf-8")
-        if river["classification"] != "text_changed" or "April 1, 2026" not in river["added_text"]:
-            raise RuntimeError("demo did not record the River Lab text change")
-        if not published.get("ok") or not listed or "2026-04-01" not in json.dumps(listed):
-            raise RuntimeError("demo did not publish the approved deadline")
+            (artifacts / "round2_final_demo.txt").write_text(text, encoding="utf-8")
+            (artifacts / "round2_final_sample_review.xlsx").write_bytes(artifact_book)
+        if loc.get("city") != "Alexandria" or loc.get("state") != "VA" or any(k in loc for k in ("addr", "zip", "latitude")):
+            raise RuntimeError("location update kept obsolete address data")
+        if HARBOR_OID_2526 in hist["approved"] or hcand["offering_id"] not in hlisted:
+            raise RuntimeError("historical new-cycle demo failed")
+        if stale_row["status"] != "stale" or "No candidate was created" not in stale_row["reason"]:
+            raise RuntimeError("stale row was not rejected")
         if repeat["counts"]["new_items"] != 0:
-            raise RuntimeError("repeat monitor created review work")
+            raise RuntimeError("unchanged page created review work")
+        if approved[0]["status"] != "accepted" or empty_result[0]["status"] != "no_decision" or tamper_result[0]["status"] != "stale":
+            raise RuntimeError("round 1 safeguards failed in the demo")
         return [text]
+
 
 
 def main():

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from review.store import approved_facts, atomic_write_json, utcnow
 
 from .normalize import as_bytes, reviewable_text, sha256_bytes, sha256_text
-from .queue import record_text_change, record_unsupported, text_diff
+from .queue import record_text_change, record_unsupported
 from .snapshots import EphemeralSnapshots, snapshot_id_for
 
 
@@ -120,17 +120,17 @@ def _check_one(store, source, fetcher, snapshots, now):
             detail.update(classification="unchanged", note="Normalized text matches the last check. No new review item.")
             _note_check(store, source, "unchanged", norm_sha, now, detail["note"])
         else:
-            added, removed = text_diff(previous_text, reviewable)
             item, created = record_text_change(
                 store, source_id=source["source_id"], program_id=source["program_id"],
                 offering_id=source["offering_id"], program_name=name,
                 official_url=fetched.get("final_url") or source.get("url") or "",
-                normalized_sha=norm_sha, added=added, removed=removed, now=now,
+                normalized_sha=norm_sha, current_text=reviewable, previous_text=previous_text, now=now,
                 source_authority=source.get("source_authority") or "unknown",
             )
             detail.update(
                 classification="text_changed", review_id=item["review_id"], queued=created,
-                duplicate_suppressed=not created, added_text=added, removed_text=removed,
+                duplicate_suppressed=not created, added_text=item.get("added_text") or "",
+                removed_text=item.get("removed_text") or "",
                 note="Text changed. A review item lists the added and removed lines. No fact was written.",
             )
             _note_check(store, source, "text_changed", norm_sha, now, detail["note"])
