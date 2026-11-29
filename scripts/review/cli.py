@@ -132,7 +132,7 @@ def cmd_status(args):
 
 def cmd_serve(args):
     from .server import serve
-    serve(args.workspace, host=args.host, port=args.port, repo_root=args.repo_root)
+    serve(args.workspace, host=args.host, port=args.port, repo_root=args.repo_root, public_root=args.public_root)
 
 
 def build_parser():
@@ -163,6 +163,7 @@ def build_parser():
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--repo-root")
+    s.add_argument("--public-root", help="Isolated public checkout. Never this repository.")
     s.set_defaults(func=cmd_serve)
     return p
 

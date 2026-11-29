@@ -193,7 +193,7 @@ def public_offering(program, offering, today, verified_at, published_at):
     }
 
 
-def build_catalog_document(store, today, generated_at, release_id=None):
+def build_catalog_document(store, today, generated_at, release_id=None, refreshed_on=None):
     skipped = []
     programs = {}
     year = store.get("directory_school_year") or DIRECTORY_SCHOOL_YEAR
@@ -243,6 +243,8 @@ def build_catalog_document(store, today, generated_at, release_id=None):
         "offering_count": sum(len(p["offerings"]) for p in program_list),
         "programs": program_list,
     }
+    if refreshed_on:
+        catalog["refreshed_on"] = str(refreshed_on)[:10]
     return catalog, skipped
 
 
@@ -270,8 +272,16 @@ def catalog_sha256(catalog):
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def write_catalog_atomic(path, catalog, previous_path=None, repo_root=None, allow_production=False):
-    if is_production_catalog_path(path, repo_root=repo_root) and not allow_production:
+def write_catalog_atomic(path, catalog, previous_path=None, repo_root=None, allow_production=False, isolated_public=False):
+    production = False
+    if repo_root:
+        prod = os.path.abspath(os.path.join(repo_root, PRODUCTION_CATALOG_SUFFIX))
+        production = os.path.abspath(path) == prod
+    elif is_production_catalog_path(path, repo_root=repo_root):
+        production = True
+    if isolated_public and repo_root:
+        production = os.path.abspath(path) == os.path.abspath(os.path.join(repo_root, PRODUCTION_CATALOG_SUFFIX))
+    if production and not allow_production:
         return {
             "ok": False,
             "fatal": True,
@@ -297,16 +307,19 @@ def write_catalog_atomic(path, catalog, previous_path=None, repo_root=None, allo
         }
 
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-catalog-", suffix=".json", dir=os.path.dirname(path) or ".")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(catalog, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except Exception as exc:
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-catalog-", suffix=".json", dir=os.path.dirname(path) or ".")
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(catalog, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+            os.replace(tmp, path)
+        except Exception as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return {"ok": False, "fatal": True, "reason": f"write failed; previous release retained: {exc}", "wrote": False}
+    except OSError as exc:
         return {"ok": False, "fatal": True, "reason": f"write failed; previous release retained: {exc}", "wrote": False}
     return {"ok": True, "fatal": False, "reason": "catalog written", "wrote": True, "sha256": catalog_sha256(catalog)}

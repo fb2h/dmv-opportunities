@@ -36,6 +36,8 @@ Contract 2.4.2 (Appendix C plus Round 1.1 / 1.2) changes directory membership an
 
 Round 2 checks official sources already tied to known programs, saves a normalized text snapshot, and queues a text diff for a person to review. It does not extract facts, discover new programs, run on a schedule, or publish. Ryan types any update in the Round 1 workbook. See `scripts/monitor/README.md`. The PR check is `.github/workflows/round2-acceptance.yml`.
 
+Round 3 connects those pieces. The private review workspace is the backend. Excel is only the review file. A separate checkout receives the public catalog. Nightly checking is prepared and not scheduled. See `docs/windows-operator-guide.md`. The PR check is `.github/workflows/round3-acceptance.yml`.
+
 **Production freeze.** Until an owner-reviewed migration/activation plan, merging this branch must not publish. The legacy builder in `.github/workflows/site.yml` is frozen (no schedule, no push-to-main, no Pages deploy path). The currently deployed GitHub Pages site remains untouched by that freeze. Do not run the Round 1 review tool against production records.
 
 ## Rules in one paragraph

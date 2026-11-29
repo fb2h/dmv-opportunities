@@ -1,0 +1,20 @@
+# Prepared unattended path. Not activated.
+# No schedule, no push trigger, no Pages deploy, no secrets.
+# A manual run only records that live monitoring is still off.
+name: Nightly monitor (not activated)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  not-activated:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Live nightly monitoring is not activated
+        run: |
+          echo "Live nightly monitoring is not activated."
+          echo "This workflow has no schedule and does not publish a catalog."
+          echo "When the owner activates it, run scripts/nightly_monitor.py against the private review workspace."

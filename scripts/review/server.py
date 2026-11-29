@@ -86,6 +86,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 "memberships": list(store.get("memberships", {})),
                 "decision_saved_at": pub.get("decision_saved_at"),
                 "last_published_release_id": pub.get("last_published_release_id"),
+                "last_published_at": pub.get("last_published_at"),
+                "refreshed_on": pub.get("refreshed_on"),
+                "last_publication_error": pub.get("last_publication_error"),
                 "decision_saved_is_not_published": pub.get("decision_saved_at") and pub.get("last_published_at") != pub.get("decision_saved_at"),
             })
             return
@@ -138,7 +141,14 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if self.path == "/publish":
             today = fields.get("today") or None
             try:
-                result = publish_test_catalog(self._workspace(), today=today, repo_root=self.server.repo_root)
+                if self.server.public_root:
+                    from .release import release_to_checkout
+                    result = release_to_checkout(
+                        self._workspace(), self.server.public_root, today=today,
+                        repo_root=self.server.repo_root, expected_head=head_sha(self._workspace()),
+                    )
+                else:
+                    result = publish_test_catalog(self._workspace(), today=today, repo_root=self.server.repo_root)
                 self._json(200 if result.get("ok") else 400, result)
             except PersistError as exc:
                 self._json(409 if exc.concurrent else 400, {"ok": False, "reason": str(exc)})
@@ -207,12 +217,13 @@ def _parse_multipart(content_type, raw):
     return fields, files
 
 
-def serve(workspace, host="127.0.0.1", port=8765, repo_root=None):
+def serve(workspace, host="127.0.0.1", port=8765, repo_root=None, public_root=None):
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("review server binds to loopback only (127.0.0.1)")
     httpd = ThreadingHTTPServer((host, port), ReviewHandler)
     httpd.workspace = os.path.abspath(workspace)
     httpd.repo_root = repo_root
+    httpd.public_root = public_root
     httpd.csrf = secrets.token_urlsafe(32)
     print(f"Round 1 reviewer on http://{host}:{port}/  workspace={httpd.workspace}")
     print("Loopback only. GitHub tokens are not loaded into this process's responses.")
