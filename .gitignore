@@ -3,6 +3,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Private reviewer notes — never commit
+# Private reviewer notes and local publication credentials — never commit
 **/.review-notes.local.json
+**/publication.local.json
 testdata/round1/runtime/

@@ -152,11 +152,17 @@ def save_store_transaction(workspace, store, message, expected_head=None):
 
 def ensure_gitignore(workspace):
     path = os.path.join(workspace, ".gitignore")
-    needed = f"data/review/{NOTES_FILENAME}\n"
     existing = ""
     if os.path.exists(path):
         existing = open(path, encoding="utf-8").read()
+    missing = []
     if NOTES_FILENAME not in existing:
+        missing.append(f"data/review/{NOTES_FILENAME}")
+    if "publication.local.json" not in existing:
+        missing.append("data/review/publication.local.json")
+    if missing:
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(needed)
+            if existing and not existing.endswith("\n"):
+                fh.write("\n")
+            fh.write("\n".join(missing) + "\n")
     return path

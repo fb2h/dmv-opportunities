@@ -6,6 +6,7 @@ in this repository is never the target.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import date, datetime, timezone
@@ -33,9 +34,12 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
         today = date.fromisoformat(today)
     store = load_store(workspace)
     generated_at = _stamp()
-    release_id = f"release-{today.isoformat()}"
-    catalog, skipped = build_catalog_document(store, today, generated_at, release_id=release_id)
+    catalog, skipped = build_catalog_document(store, today, generated_at, release_id="pending")
     catalog.pop("refreshed_on", None)
+    catalog.pop("release_id", None)
+    preimage = catalog_sha256(catalog)
+    release_id = "release-" + preimage[:20]
+    catalog["release_id"] = release_id
     catalog["deployment_status"] = "catalog_generated"
     errors = validate_catalog(catalog)
     if errors:
@@ -60,9 +64,10 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
             with open(target, "wb") as fh:
                 fh.write(previous_bytes)
         return _fail(workspace, write.get("reason") or "catalog was not written", skipped)
+    file_sha = hashlib.sha256(open(target, "rb").read()).hexdigest()
     release_meta = {
         "release_id": release_id,
-        "catalog_sha": write.get("sha256"),
+        "catalog_sha": file_sha,
         "refreshed_on": today.isoformat(),
     }
     release_path = os.path.join(os.path.dirname(target), "release.json")
@@ -83,7 +88,7 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
     store.setdefault("publication", {})
     store["publication"]["last_published_release_id"] = release_id
     store["publication"]["last_published_at"] = generated_at
-    store["publication"]["last_catalog_sha256"] = catalog_sha256(catalog)
+    store["publication"]["last_catalog_sha256"] = file_sha
     store["publication"]["status"] = "catalog_generated"
     store["publication"]["last_publication_error"] = None
     store["publication"]["last_decision_commit"] = head_sha(workspace)
@@ -101,7 +106,7 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
             "reason": f"public catalog written but the backend record was not saved: {exc}",
             "release_id": release_id,
             "output": target,
-            "sha256": write.get("sha256"),
+            "sha256": file_sha,
         }
     return {
         "ok": True,
@@ -109,7 +114,7 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
         "status": "catalog_generated",
         "release_id": release_id,
         "output": target,
-        "sha256": write.get("sha256"),
+        "sha256": file_sha,
         "program_count": catalog["program_count"],
         "offering_count": catalog["offering_count"],
         "skipped": skipped,
@@ -135,7 +140,7 @@ def _fail(workspace, reason, skipped=None):
     }
 
 
-def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=True, deployer=None, deployed_site=None, today=None, repo_root=None):
+def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=True, deployer=None, deployed_site=None, today=None, repo_root=None, branch="site"):
     """Transfer a catalog, then record a refresh date only after deployment is confirmed.
 
     deployer=None means no GitHub Pages target is configured. That is
@@ -152,21 +157,23 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
         except PersistError as exc:
             _set_status(workspace, status, error=str(exc))
             return _status_result(False, status, f"backend push was rejected; local approvals were kept: {exc}", recoverable=True)
-    prepared = release_to_checkout(workspace, public_root, today=today, repo_root=repo_root)
-    if not prepared.get("ok"):
-        _set_status(workspace, "deployment_failed", error=prepared.get("reason"))
-        return _status_result(False, "deployment_failed", prepared.get("reason"), recoverable=True)
-    status = "catalog_generated"
-    _set_status(workspace, status, error=None)
-    if remote_url:
-        _ensure_remote(public_root, remote_url)
-        try:
-            push_ff_only(public_root, remote="origin", branch="site")
-        except PersistError as exc:
-            _set_status(workspace, status, error=str(exc))
-            return _status_result(False, status, f"catalog was generated but the remote rejected the push: {exc}", recoverable=True)
-        status = "catalog_transferred"
+    prepared = _reusable_release(workspace, public_root)
+    if prepared is None:
+        prepared = release_to_checkout(workspace, public_root, today=today, repo_root=repo_root)
+        if not prepared.get("ok"):
+            _set_status(workspace, "deployment_failed", error=prepared.get("reason"))
+            return _status_result(False, "deployment_failed", prepared.get("reason"), recoverable=True)
+        status = "catalog_generated"
         _set_status(workspace, status, error=None)
+        if remote_url:
+            _ensure_remote(public_root, remote_url)
+            try:
+                push_ff_only(public_root, remote="origin", branch=branch)
+            except PersistError as exc:
+                _set_status(workspace, status, error=str(exc))
+                return _status_result(False, status, f"catalog was generated but the remote rejected the push: {exc}", recoverable=True)
+            status = "catalog_transferred"
+            _set_status(workspace, status, error=None)
     if deployer is None:
         _set_status(workspace, "deployment_pending", error="GitHub Pages deployment is not confirmed")
         return _status_result(False, "deployment_pending", "catalog was transferred; deployment is not confirmed, so the refresh date was not changed")
@@ -174,16 +181,35 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
         confirmed = deployer(prepared.get("output"))
     except Exception as exc:
         confirmed = False
+        outcome = None
         failure = str(exc)
     else:
+        outcome = confirmed if isinstance(confirmed, dict) else None
         failure = None
+    if isinstance(confirmed, dict) and confirmed.get("pending") is True:
+        _remember_pending(workspace, confirmed, prepared.get("release_id"))
+        return _status_result(
+            False, "deployment_pending",
+            confirmed.get("reason") or "deployment is still running for this release",
+            release_id=prepared.get("release_id"),
+        )
     if isinstance(confirmed, dict):
-        if not confirmed.get("ok") or confirmed.get("release_id") != prepared.get("release_id"):
-            failure = failure or "deployment was not confirmed for this release"
+        if confirmed.get("release_id") not in (None, prepared.get("release_id")) or not confirmed.get("ok"):
+            failure = failure or confirmed.get("reason") or "deployment was not confirmed for this release"
             confirmed = False
     if not confirmed:
+        if outcome and outcome.get("pending_run"):
+            _keep_pending(workspace, outcome.get("pending_run"), prepared.get("release_id"))
         _set_status(workspace, "deployment_failed", error=failure or "deployment was not confirmed")
         return _status_result(False, "deployment_failed", failure or "deployment failed", recoverable=True, release_id=prepared.get("release_id"))
+    confirmed_id = prepared.get("release_id")
+    pending_id = None
+    run_id = None
+    if isinstance(confirmed, dict):
+        pending_id = (confirmed.get("pending_run") or {}).get("release_id")
+        run_id = confirmed.get("workflow_run_id")
+    if pending_id and pending_id != confirmed_id:
+        return _status_result(False, "deployment_failed", "an older release cannot replace a newer successful deployment", release_id=confirmed_id)
     release_path = os.path.join(os.path.dirname(prepared["output"]), "release.json")
     refreshed = json.load(open(release_path, encoding="utf-8"))["refreshed_on"]
     catalog = json.loads(open(prepared["output"], encoding="utf-8").read())
@@ -198,7 +224,10 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
     store["publication"]["status"] = "deployment_successful"
     store["publication"]["refreshed_on"] = refreshed
     store["publication"]["deployment_confirmed_at"] = _stamp()
-    store["publication"]["confirmed_release_id"] = prepared.get("release_id")
+    store["publication"]["confirmed_release_id"] = confirmed_id
+    store["publication"]["confirmed_catalog_sha"] = prepared.get("sha256")
+    store["publication"]["confirmed_run_id"] = run_id
+    store["publication"]["pending_run"] = None
     store["publication"]["last_publication_error"] = None
     from .persist import save_store_transaction
     save_store_transaction(workspace, store, "review: deployment confirmed")
@@ -212,6 +241,65 @@ def _ensure_remote(public_root, remote_url):
         run_git(public_root, "remote", "add", "origin", remote_url)
     else:
         run_git(public_root, "remote", "set-url", "origin", remote_url)
+
+
+def _decision_sha(store):
+    payload = {
+        "approved": store.get("approved") or {},
+        "memberships": store.get("memberships") or {},
+        "candidates": {key: (value or {}).get("status") for key, value in (store.get("candidates") or {}).items()},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _reusable_release(workspace, public_root):
+    """Poll the open run when the same approvals are still waiting. Do not dispatch again."""
+    from .pages_deploy import FAILED_CONCLUSIONS
+    store = load_store(workspace)
+    pending = (store.get("publication") or {}).get("pending_run") or {}
+    if not pending.get("workflow_run_id") or pending.get("conclusion") in FAILED_CONCLUSIONS:
+        return None
+    if pending.get("decision_sha") != _decision_sha(store):
+        return None
+    catalog = os.path.join(public_root, "site", "data", "catalog.json")
+    release_path = os.path.join(public_root, "site", "data", "release.json")
+    if not (os.path.exists(catalog) and os.path.exists(release_path)):
+        return None
+    release = json.load(open(release_path, encoding="utf-8"))
+    if release.get("release_id") != pending.get("release_id") or release.get("catalog_sha") != pending.get("catalog_sha"):
+        return None
+    return {"ok": True, "release_id": release["release_id"], "output": catalog, "sha256": release["catalog_sha"], "reused": True}
+
+
+def _keep_pending(workspace, pending, release_id):
+    store = load_store(workspace)
+    store.setdefault("publication", {})
+    pending = dict(pending or {})
+    pending["release_id"] = pending.get("release_id") or release_id
+    pending["decision_sha"] = _decision_sha(store)
+    previous = store["publication"].get("refreshed_on")
+    store["publication"]["pending_run"] = pending
+    store["publication"]["refreshed_on"] = previous
+    try:
+        from .persist import save_store_transaction
+        save_store_transaction(workspace, store, "review: remember deployment run")
+    except PersistError:
+        pass
+
+
+def _remember_pending(workspace, confirmed, release_id):
+    _keep_pending(workspace, confirmed.get("pending_run") or {}, release_id)
+    store = load_store(workspace)
+    store.setdefault("publication", {})
+    previous = store["publication"].get("refreshed_on")
+    store["publication"]["status"] = "deployment_pending"
+    store["publication"]["refreshed_on"] = previous
+    store["publication"]["last_publication_error"] = None
+    try:
+        from .persist import save_store_transaction
+        save_store_transaction(workspace, store, "review: deployment pending")
+    except PersistError:
+        pass
 
 
 def _set_status(workspace, status, error):

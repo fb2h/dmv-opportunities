@@ -28,16 +28,8 @@ jobs:
       name: github-pages
     steps:
       - uses: actions/checkout@v4
-      - name: Reject a run that does not match this release
-        run: |
-          python3 - << 'PY'
-          import json, os, sys
-          release = json.load(open("site/data/release.json", encoding="utf-8"))
-          if release.get("release_id") != os.environ["RELEASE_ID"]:
-              sys.exit("release id does not match this catalog")
-          if release.get("catalog_sha") != os.environ["CATALOG_SHA"]:
-              sys.exit("catalog sha does not match this catalog")
-          PY
+      - name: Reject a catalog whose file hash does not match this release
+        run: python3 scripts/review/pages_check.py
         env:
           RELEASE_ID: ${{ inputs.release_id }}
           CATALOG_SHA: ${{ inputs.catalog_sha }}

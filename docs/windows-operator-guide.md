@@ -21,7 +21,10 @@ Someone else does this once. It is not part of a normal review.
 2. Keep the private review folder outside the public website folder.
 3. Point the launcher at both folders: `scripts\start_review.bat C:\DMVReview D:\DMVPublicCheckout`
 4. The private folder's Git remote is the private backend. The public folder's remote is the website repository.
-5. Authentication belongs in Git or GitHub Actions on that private repository, not in the workbook and not in the browser page.
+5. The GitHub token belongs in the private publication file, an environment variable, or an existing gh login. It does not belong in the workbook or the browser page.
 6. Live nightly checking stays off until the owner sets `PRIVATE_MONITOR` on the private repository. The public repository has no nightly schedule.
 7. The private backend and the nightly check both use the branch `review-backend`. Do not force-push it.
-8. A real GitHub Pages deployment needs an owner-approved repository that is not `fb2h/dmv-opportunities`, the environment `github-pages`, and a token stored outside this repository. The smoke test is: dispatch **Pages deploy** with the release id and catalog SHA from `site/data/release.json`, then confirm the run name is Pages deploy and those two inputs match. Until that succeeds, the review page must not say the directory was published.
+8. Publication settings live in the private review folder at `data\review\publication.local.json`. That file is gitignored. It names the public checkout, the Git remote, the Pages repository, and the site branch. Do not put `fb2h/dmv-opportunities` there.
+9. The token is read from that local file, or from `GITHUB_TOKEN` / `GH_TOKEN`, or from an existing `gh auth` login. It is not written into the workbook, the website, or this repository.
+10. The Pages repository must be a different repository, with the Actions deployment source, a `github-pages` environment, and the site branch named in the config (the default name is `site`). The same branch is what gets pushed and what the workflow runs on.
+11. A real Pages smoke test needs that owner-provided repository and token. It is not part of this change. Until it has been run, a missing config stays in preview and must not be described as published.

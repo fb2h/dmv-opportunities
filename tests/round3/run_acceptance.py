@@ -6,12 +6,14 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import date
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -24,7 +26,7 @@ from review.catalog import build_catalog_document
 from review.migrate import inventory_from_store, migrate_master
 from review.nightly import run_nightly
 from review.release import release_to_checkout
-from review.server import ReviewHandler
+from review.server import ReviewHandler, serve
 from review.store import approved_facts, load_store
 from review.workbook import export_workbook, set_decisions
 from review.workspace import init_isolated_workspace
@@ -82,6 +84,95 @@ def fixture_book():
 
 def page(text):
     return f"<html><body><main><h1>River Lab</h1><p>{text}</p></main></body></html>"
+
+
+class GitHubFixture(BaseHTTPRequestHandler):
+    """HTTP responses shaped like the documented GitHub REST API. No invented run inputs."""
+
+    state = None
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length) if length else b""
+
+    def _json(self, code, payload):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _seen(self):
+        state = self.state
+        state["requests"].append((self.command, self.path.split("?", 1)[0]))
+        state["accept"] = self.headers.get("Accept")
+        state["api_version"] = self.headers.get("X-GitHub-Api-Version")
+        auth = self.headers.get("Authorization") or ""
+        state["auth_bearer"] = auth.startswith("Bearer ") and len(auth) > len("Bearer ")
+
+    def do_GET(self):
+        self._seen()
+        state = self.state
+        path = self.path.split("?", 1)[0]
+        repo = state["repo"]
+        if path == f"/repos/{repo}":
+            return self._json(200, {"id": 1, "full_name": repo, "private": True})
+        if path == f"/repos/{repo}/branches/{state['branch']}":
+            return self._json(200, {"name": state["branch"]})
+        if path == f"/repos/{repo}/pages":
+            return self._json(200, {"build_type": state["build_type"], "html_url": "http://127.0.0.1/pages"})
+        if path == f"/repos/{repo}/environments/github-pages":
+            return self._json(200, {"name": "github-pages"})
+        marker = "/actions/runs/"
+        if marker in path:
+            run_id = int(path.rsplit("/", 1)[-1])
+            run = state["runs"].get(run_id)
+            if not run:
+                return self._json(404, {"message": "Not Found"})
+            body = dict(run)
+            if state.get("head_from"):
+                body["head_sha"] = subprocess.check_output(
+                    ["git", "-C", state["head_from"], "rev-parse", "HEAD"], text=True
+                ).strip()
+            return self._json(200, body)
+        return self._json(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        raw = self._body()
+        self._seen()
+        state = self.state
+        state["dispatches"].append(json.loads(raw.decode("utf-8")))
+        if state.get("dispatch_status") == 204:
+            self.send_response(204)
+            self.end_headers()
+            return
+        if state.get("omit_run_id"):
+            return self._json(200, {"run_url": "http://127.0.0.1/run", "html_url": "http://127.0.0.1/html"})
+        run_id = state["next_id"]
+        state["next_id"] += 1
+        phase = state["phases"].pop(0) if state["phases"] else "success"
+        run = {
+            "id": run_id,
+            "name": "Pages deploy",
+            "path": ".github/workflows/pages-deploy.yml",
+            "event": "workflow_dispatch",
+            "status": "queued" if phase == "queued" else "completed",
+            "conclusion": None if phase == "queued" else phase,
+            "head_sha": "",
+            "head_branch": state["branch"],
+            "display_title": "Pages deploy",
+            "html_url": f"http://127.0.0.1/html/{run_id}",
+        }
+        state["runs"][run_id] = run
+        self._json(200, {
+            "workflow_run_id": run_id,
+            "run_url": f"http://127.0.0.1/runs/{run_id}",
+            "html_url": run["html_url"],
+        })
 
 
 class Runner:
@@ -482,7 +573,9 @@ class Runner:
 
     def r3_buttons(self):
         from review import BACKEND_BRANCH
-        from review.pages_deploy import SimulatedGitHub, confirm_run
+        from review.pages_deploy import GitHubClient, classify_run, track_release
+        from review.release import publish_remote
+        token = "fixture-token-do-not-print"
         book = self.tmp / "master.xlsx"
         store, _report = migrate_master(str(book), program_dir=str(self.tmp / "programs"))
         remote = self.tmp / "button-backend.git"
@@ -492,106 +585,310 @@ class Runner:
         git(ws, "push", "-u", "origin", BACKEND_BRANCH)
         public = self.tmp / "button-public"
         init_public(public)
+        git(public, "branch", "-M", "pages")
         bare = self.tmp / "button-pages.git"
-        subprocess.run(["git", "init", "--bare", "-b", "site", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "--bare", "-b", "pages", str(bare)], check=True, capture_output=True)
         git(public, "remote", "add", "origin", str(bare))
-        git(public, "push", "-u", "origin", "site")
-        client = SimulatedGitHub(succeed=False)
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), ReviewHandler)
-        httpd.workspace = str(ws)
-        httpd.repo_root = str(ROOT)
-        httpd.public_root = str(public)
-        httpd.csrf = "csrf-buttons"
-        httpd.publication = {
+        git(public, "push", "-u", "origin", "pages")
+        catalog_path = public / "site" / "data" / "catalog.json"
+        original_catalog = catalog_path.read_bytes()
+        original_head = subprocess.check_output(["git", "-C", str(public), "rev-parse", "HEAD"], text=True).strip()
+        state = {
+            "repo": "example/nonprod-pages",
+            "branch": "pages",
+            "build_type": "workflow",
+            "requests": [],
+            "dispatches": [],
+            "runs": {},
+            "next_id": 4242,
+            "phases": ["queued", "success"],
+            "head_from": str(public),
+            "dispatch_status": 200,
+            "omit_run_id": False,
+            "auth_bearer": False,
+        }
+        GitHubFixture.state = state
+        github = ThreadingHTTPServer(("127.0.0.1", 0), GitHubFixture)
+        threading.Thread(target=github.serve_forever, daemon=True).start()
+        api = f"http://127.0.0.1:{github.server_address[1]}"
+        config_path = ws / "data" / "review" / "publication.local.json"
+
+        def write_config(data):
+            config_path.write_text(json.dumps(data), encoding="utf-8")
+
+        def posts():
+            return [path for method, path in state["requests"] if method == "POST"]
+
+        preview_port, preview_csrf = self._start_app(ws, str(public))
+        preview = self._post_form(preview_port, "/publish", preview_csrf)
+        write_config({
+            "public_root": str(public),
+            "public_remote": "https://github.com/fb2h/dmv-opportunities.git",
+            "pages_repo": "fb2h/dmv-opportunities",
+            "pages_branch": "pages",
             "backend_remote": True,
+            "api_base": api,
+            "token": token,
+        })
+        prod_port, prod_csrf = self._start_app(ws, None)
+        before_posts = len(posts())
+        refused_prod = self._post_form(prod_port, "/publish", prod_csrf)
+        write_config({
+            "public_root": str(public),
+            "public_remote": "https://github.com/other/pages.git",
+            "pages_repo": "example/nonprod-pages",
+            "pages_branch": "pages",
+            "backend_remote": True,
+            "api_base": api,
+            "token": token,
+        })
+        mismatch_port, mismatch_csrf = self._start_app(ws, None)
+        refused_mismatch = self._post_form(mismatch_port, "/publish", mismatch_csrf)
+        state["build_type"] = "legacy"
+        write_config({
+            "public_root": str(public),
             "public_remote": str(bare),
             "pages_repo": "example/nonprod-pages",
-            "pages_branch": "site",
+            "pages_branch": "pages",
+            "backend_remote": True,
+            "api_base": api,
+            "token": token,
+        })
+        legacy_port, legacy_csrf = self._start_app(ws, None)
+        refused_legacy = self._post_form(legacy_port, "/publish", legacy_csrf)
+        legacy_posts = len(posts())
+        head_after_refusal = subprocess.check_output(["git", "-C", str(public), "rev-parse", "HEAD"], text=True).strip()
+        catalog_after_refusal = catalog_path.read_bytes()
+        state["build_type"] = "workflow"
+        port, csrf = self._start_app(ws, None)
+        downloaded = urlopen(f"http://127.0.0.1:{port}/download").read()
+        sheets = read_xlsx(downloaded)
+        river = next(row for row in sheets["Review"] if row["offering_id"] == "off-river-2627")
+        self.check(
+            "R3-17",
+            "The downloaded workbook has readable columns and a conflict flag",
+            river.get("pay") and "{" not in river["pay"] and river.get("conflict") and len(sheets["Conflicts"]) >= 1,
+            river.get("pay"),
+        )
+        cid = river["candidate_id"]
+        correction_table = [list(sheets["Corrections"][0].keys())]
+        for item in sheets["Corrections"]:
+            if item["candidate_id"] == cid:
+                item["deadline"] = "2026-05-01"
+                item["pay"] = "unknown"
+            correction_table.append(list(item.values()))
+        review_table = [list(sheets["Review"][0].keys())] + [list(item.values()) for item in sheets["Review"]]
+        payload = write_xlsx([("Review", review_table), ("Corrections", correction_table)])
+        result = self._post_xlsx(port, "/upload", payload, csrf)
+        created = next(item for item in result["results"] if item.get("status") == "candidate_created")
+        new_id = created["new_candidate_id"]
+        again = urlopen(f"http://127.0.0.1:{port}/download").read()
+        review = read_xlsx(again)["Review"]
+        for item in review:
+            item["Decision"] = "Approve" if item["candidate_id"] == new_id else ""
+        approved = write_xlsx([
+            ("Review", [list(review[0].keys())] + [list(item.values()) for item in review]),
+            ("Corrections", [list(read_xlsx(again)["Corrections"][0].keys())]),
+        ])
+        saved = self._post_xlsx(port, "/upload", approved, csrf)
+        pending = self._post_form(port, "/publish", csrf)
+        again_pending = self._post_form(port, "/publish", csrf)
+        pending_run = (load_store(str(ws)).get("publication") or {}).get("pending_run") or {}
+        run_id = pending_run.get("workflow_run_id")
+        state["runs"][run_id]["status"] = "completed"
+        state["runs"][run_id]["conclusion"] = "failure"
+        failed = self._post_form(port, "/publish", csrf)
+        retried = self._post_form(port, "/publish", csrf)
+        final = load_store(str(ws))
+        offering = final["offerings"]["off-river-2627"]
+        transferred = json.loads(catalog_path.read_text(encoding="utf-8"))
+        file_sha = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+        release = json.loads((public / "site" / "data" / "release.json").read_text(encoding="utf-8"))
+        success_run = state["runs"][state["next_id"] - 1]
+        matched = {
+            "id": 7,
+            "name": "Pages deploy",
+            "path": ".github/workflows/pages-deploy.yml",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "abc",
+            "head_branch": "pages",
+            "display_title": "Pages deploy",
+            "html_url": "http://127.0.0.1/html/7",
         }
-        httpd.pages_client = client
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        port = httpd.server_address[1]
-        try:
-            downloaded = urlopen(f"http://127.0.0.1:{port}/download").read()
-            sheets = read_xlsx(downloaded)
-            river = next(row for row in sheets["Review"] if row["offering_id"] == "off-river-2627")
-            self.check(
-                "R3-17",
-                "The downloaded workbook has readable columns and a conflict flag",
-                river.get("pay") and "{" not in river["pay"] and river.get("conflict") and len(sheets["Conflicts"]) >= 1,
-                river.get("pay"),
-            )
-            cid = river["candidate_id"]
-            correction_table = [list(sheets["Corrections"][0].keys())]
-            for item in sheets["Corrections"]:
-                if item["candidate_id"] == cid:
-                    item["deadline"] = "2026-05-01"
-                    item["pay"] = "unknown"
-                correction_table.append(list(item.values()))
-            review_table = [list(sheets["Review"][0].keys())] + [list(item.values()) for item in sheets["Review"]]
-            payload = write_xlsx([("Review", review_table), ("Corrections", correction_table)])
-            result = self._post_xlsx(port, "/upload", payload)
-            created = next(item for item in result["results"] if item.get("status") == "candidate_created")
-            new_id = created["new_candidate_id"]
-            again = urlopen(f"http://127.0.0.1:{port}/download").read()
-            review = read_xlsx(again)["Review"]
-            for item in review:
-                item["Decision"] = "Approve" if item["candidate_id"] == new_id else ""
-            approved = write_xlsx([
-                ("Review", [list(review[0].keys())] + [list(item.values()) for item in review]),
-                ("Corrections", [list(read_xlsx(again)["Corrections"][0].keys())]),
-            ])
-            saved = self._post_xlsx(port, "/upload", approved)
-            failed = self._post_form(port, "/publish")
-            client.succeed = True
-            retried = self._post_form(port, "/publish")
-            wrong = confirm_run(
-                {"conclusion": "success", "name": "Pages deploy", "inputs": {"release_id": "other", "catalog_sha": "0"}},
-                failed.get("release_id") or "release",
-                "abc",
-            )
-            final = load_store(str(ws))
-            offering = final["offerings"]["off-river-2627"]
-            self.check(
-                "R3-18",
-                "The button endpoints correct, approve, transfer, and retry a deployment",
-                result.get("site_published") is False
-                and saved.get("backend_pushed") is True
-                and "off-river-2627" in final["approved"]
-                and offering["app"]["deadlines"][0]["date"] == "2026-05-01"
-                and offering["comp"]["status"] == "unknown"
-                and offering.get("grades", {}).get("values")
-                and failed.get("status") == "deployment_failed"
-                and failed.get("published") is False
-                and "refreshed_on" not in json.loads((public / "site" / "data" / "catalog.json").read_text())
-                and retried.get("status") == "deployment_successful"
-                and retried.get("simulated_pages") is True
-                and wrong is False
-                and client.calls,
-                f"fail={failed.get('status')} retry={retried.get('status')} {failed.get('reason')}",
-            )
-        finally:
-            httpd.shutdown()
+        problems = []
+        if result.get("site_published") is not False or saved.get("backend_pushed") is not True:
+            problems.append("upload did not stay local and synchronized")
+        if "off-river-2627" not in final["approved"]:
+            problems.append("approval missing")
+        if offering["app"]["deadlines"][0]["date"] != "2026-05-01" or offering["comp"]["status"] != "unknown":
+            problems.append("correction was not applied")
+        if not offering.get("grades", {}).get("values"):
+            problems.append("grades missing")
+        if pending.get("status") != "deployment_pending" or again_pending.get("status") != "deployment_pending":
+            problems.append(f"pending statuses {pending.get('status')} {again_pending.get('status')}")
+        if pending.get("release_id") != again_pending.get("release_id"):
+            problems.append("pending retry changed the release")
+        if len(state["dispatches"]) != 2:
+            problems.append(f"dispatch count {len(state['dispatches'])}")
+        elif state["dispatches"][0]["ref"] != "pages" or set(state["dispatches"][0]["inputs"]) != {"release_id", "catalog_sha"}:
+            problems.append("dispatch body")
+        if failed.get("status") != "deployment_failed" or failed.get("published") is not False:
+            problems.append(f"failure status {failed.get('status')}")
+        if retried.get("status") != "deployment_successful" or retried.get("published") is not True:
+            problems.append(f"success status {retried.get('status')} {retried.get('reason')}")
+        if not re.fullmatch(r"release-[0-9a-f]{20}", pending.get("release_id") or ""):
+            problems.append(f"release id {pending.get('release_id')}")
+        if len(state["dispatches"]) > 1 and state["dispatches"][0]["inputs"]["catalog_sha"] != state["dispatches"][-1]["inputs"]["catalog_sha"]:
+            if state["dispatches"][0]["inputs"]["release_id"] == state["dispatches"][-1]["inputs"]["release_id"]:
+                problems.append("distinct catalogs shared a release id")
+        if "refreshed_on" in transferred:
+            problems.append("transferred catalog contains refreshed_on")
+        if final["publication"].get("refreshed_on") != "2026-06-20":
+            problems.append(f"backend refresh {final['publication'].get('refreshed_on')}")
+        if release.get("catalog_sha") != file_sha:
+            problems.append("release.json sha is not the file hash")
+        if len(state["dispatches"]) > 1 and state["dispatches"][-1]["inputs"]["catalog_sha"] != file_sha:
+            problems.append("success dispatch sha is not the file hash")
+        if state["dispatches"] and state["dispatches"][0]["inputs"]["catalog_sha"] != pending_run.get("catalog_sha"):
+            problems.append("dispatched sha is not the pending catalog sha")
+        if success_run.get("inputs") is not None or "inputs" in success_run:
+            problems.append("workflow run invented inputs")
+        if classify_run(matched, {"workflow_run_id": 7, "head_sha": "abc", "head_branch": "pages"}) != "success":
+            problems.append("documented success run was rejected")
+        if classify_run(dict(matched, head_sha="other"), {"workflow_run_id": 7, "head_sha": "abc", "head_branch": "pages"}) != "failed":
+            problems.append("unrelated head sha was accepted")
+        if not (pending.get("simulated_pages") and retried.get("simulated_pages")):
+            problems.append("fixture response was not labeled as a test API")
+        if GitHubClient(token).simulated:
+            problems.append("api.github.com was labeled simulated")
+        if token in json.dumps(pending) or token in json.dumps(retried):
+            problems.append("token leaked into the response")
+        if state.get("accept") != "application/vnd.github+json" or state.get("api_version") != "2026-03-10" or not state.get("auth_bearer"):
+            problems.append("github request headers")
+        if not str(posts()[0]).endswith("/actions/workflows/pages-deploy.yml/dispatches"):
+            problems.append(posts()[0] if posts() else "no dispatch")
+        self.check(
+            "R3-18",
+            "Startup loads config, and /publish tracks one workflow run through pending, failure, and success",
+            not problems,
+            "; ".join(problems),
+        )
+        self.check(
+            "R3-19",
+            "Missing config stays in preview, and an unauthorized destination is refused before transfer",
+            preview.get("status") == "preview"
+            and preview.get("published") is False
+            and refused_prod.get("status") == "refused"
+            and "fb2h/dmv-opportunities" in (refused_prod.get("reason") or "")
+            and refused_mismatch.get("status") == "refused"
+            and refused_legacy.get("status") == "refused"
+            and "Actions" in (refused_legacy.get("reason") or "")
+            and legacy_posts == before_posts
+            and head_after_refusal == original_head
+            and catalog_after_refusal == original_catalog
+            and token not in json.dumps(refused_prod),
+            f"preview={preview.get('status')} prod={refused_prod.get('status')} {refused_prod.get('reason')} legacy={refused_legacy.get('reason')}",
+        )
+        refreshed = final["publication"].get("refreshed_on")
+        confirmed_at = final["publication"].get("deployment_confirmed_at")
 
-    def _post_xlsx(self, port, path, payload):
+        def older(_path):
+            current = json.loads((public / "site" / "data" / "release.json").read_text(encoding="utf-8"))
+            return {"ok": True, "release_id": current["release_id"], "pending_run": {"release_id": "release-old"}, "workflow_run_id": 1}
+
+        blocked = publish_remote(
+            str(ws), str(public), remote_url=str(bare), backend_remote=False, deployer=older,
+            deployed_site=str(self.tmp / "unused-deployed"), today="2026-07-01", repo_root=str(ROOT), branch="pages",
+        )
+        after_block = load_store(str(ws))
+        digest = hashlib.sha256(b'{"hello": 1}\n').hexdigest()
+        check_dir = self.tmp / "sha-check"
+        check_dir.mkdir()
+        (check_dir / "catalog.json").write_bytes(b'{"hello": 1}\n')
+        (check_dir / "release.json").write_text(
+            json.dumps({"release_id": "release-abc", "catalog_sha": digest, "refreshed_on": "2026-06-20"}),
+            encoding="utf-8",
+        )
+        before_bytes = (check_dir / "catalog.json").read_bytes()
+        env = os.environ.copy()
+        env.update({
+            "CATALOG_PATH": str(check_dir / "catalog.json"),
+            "RELEASE_PATH": str(check_dir / "release.json"),
+            "CATALOG_SHA": "0" * 64,
+            "RELEASE_ID": "release-abc",
+        })
+        bad = subprocess.run([sys.executable, str(ROOT / "scripts" / "review" / "pages_check.py")], env=env, capture_output=True, text=True)
+        unchanged = (check_dir / "catalog.json").read_bytes() == before_bytes
+        env["CATALOG_SHA"] = digest
+        good = subprocess.run([sys.executable, str(ROOT / "scripts" / "review" / "pages_check.py")], env=env, capture_output=True, text=True)
+        workflow = (ROOT / ".github" / "workflows" / "pages-deploy.yml").read_text(encoding="utf-8")
+        state["dispatch_status"] = 204
+        untracked = track_release(
+            GitHubClient(token, api), {}, "example/nonprod-pages", "pages", "release-untracked", "ab" * 32, "abc",
+        )
+        state["dispatch_status"] = 200
+        state["omit_run_id"] = True
+        missing = track_release(
+            GitHubClient(token, api), {}, "example/nonprod-pages", "pages", "release-missing", "cd" * 32, "def",
+        )
+        self.check(
+            "R3-20",
+            "A wrong catalog SHA stops before deployment, a 204 is not a tracked run, and an older release cannot replace a newer one",
+            bad.returncode != 0 and unchanged and good.returncode == 0
+            and (check_dir / "catalog.json").read_bytes() == before_bytes
+            and workflow.index("pages_check.py") < workflow.index("refreshed_on")
+            and "workflow_dispatch:" in workflow and "schedule:" not in workflow
+            and untracked.get("kind") == "untracked" and not untracked.get("workflow_run_id")
+            and missing.get("kind") == "untracked" and not missing.get("workflow_run_id")
+            and blocked.get("status") == "deployment_failed"
+            and "older release" in (blocked.get("reason") or "")
+            and after_block["publication"].get("refreshed_on") == refreshed
+            and after_block["publication"].get("deployment_confirmed_at") == confirmed_at
+            and "off-river-2627" in after_block["approved"],
+            f"check={bad.returncode} blocked={blocked.get('status')} {blocked.get('reason')} untracked={untracked.get('kind')}",
+        )
+        github.shutdown()
+
+    def _start_app(self, workspace, public_root):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        threading.Thread(
+            target=serve,
+            kwargs={"workspace": str(workspace), "port": port, "repo_root": str(ROOT), "public_root": public_root},
+            daemon=True,
+        ).start()
+        last = None
+        for _ in range(50):
+            try:
+                html = urlopen(f"http://127.0.0.1:{port}/", timeout=0.5).read().decode("utf-8")
+                return port, re.search(r'name="csrf" value="([^"]+)"', html).group(1)
+            except Exception as exc:
+                last = exc
+                time.sleep(0.05)
+        raise RuntimeError(f"review app did not start: {last}")
+
+    def _post_xlsx(self, port, path, payload, csrf):
         boundary = "----r3buttons"
         body = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\ncsrf-buttons\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"workbook\"; filename=\"review.xlsx\"\r\n"
             "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
         ).encode() + payload + f"\r\n--{boundary}--\r\n".encode()
         req = Request(
             f"http://127.0.0.1:{port}{path}", data=body, method="POST",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "X-CSRF-Token": "csrf-buttons"},
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "X-CSRF-Token": csrf},
         )
         return json.loads(urlopen(req).read().decode("utf-8"))
 
-    def _post_form(self, port, path):
-        body = b"csrf=csrf-buttons&today=2026-06-20"
+    def _post_form(self, port, path, csrf):
+        body = f"csrf={csrf}&today=2026-06-20".encode()
         req = Request(
             f"http://127.0.0.1:{port}{path}", data=body, method="POST",
-            headers={"Content-Type": "application/x-www-form-urlencoded", "X-CSRF-Token": "csrf-buttons"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "X-CSRF-Token": csrf},
         )
         try:
             return json.loads(urlopen(req).read().decode("utf-8"))
@@ -606,7 +903,7 @@ class Runner:
             problems.append("production catalog changed")
         if not (ROOT / "CONTRACT.md").read_text(encoding="utf-8").splitlines()[3].startswith("**Contract version: 2.4.2"):
             problems.append("contract changed")
-        for name in ("site.yml", "nightly-monitor.yml", "round3-acceptance.yml", "round1-acceptance.yml", "round2-acceptance.yml"):
+        for name in ("site.yml", "nightly-monitor.yml", "pages-deploy.yml", "round3-acceptance.yml", "round1-acceptance.yml", "round2-acceptance.yml"):
             text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
             active = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
             if re.search(r"(?m)^\s*schedule\s*:", active):

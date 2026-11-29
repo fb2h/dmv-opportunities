@@ -2,8 +2,9 @@
 
 Chosen as the lowest-dependency secure local utility: no Flask, no Node,
 no public bind. State-changing requests require POST + CSRF. Writes stay
-inside the isolated workspace review tree. GitHub tokens are never read
-or sent to the browser.
+inside the isolated workspace review tree. A GitHub token may be read from
+the private review folder, the environment, or gh, and is never sent to
+the browser.
 """
 from __future__ import annotations
 
@@ -65,7 +66,12 @@ class ReviewHandler(BaseHTTPRequestHandler):
         # Strip any accidental secret-looking keys.
         text = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
         for key in FORBIDDEN_ENV:
-            text = text.replace(os.environ.get(key, "___never___"), "[redacted]")
+            value = os.environ.get(key)
+            if value:
+                text = text.replace(value, "[redacted]")
+        token = getattr(self.server, "github_token", None)
+        if token:
+            text = text.replace(token, "[redacted]")
         self._send(code, text, "application/json; charset=utf-8")
 
     def do_GET(self):
@@ -153,7 +159,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self._json(404, {"ok": False, "reason": "unknown action"})
 
     def _publication(self):
-        return getattr(self.server, "publication", None) or {}
+        loaded = getattr(self.server, "publication", None)
+        if loaded:
+            return loaded
+        from .pages_deploy import load_publication_config
+        return load_publication_config(self._workspace())
 
     def _import_bytes(self, data):
         sync = sync_from_authoritative(self._workspace())
@@ -209,35 +219,66 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 "simulated_pages": False,
                 "reason": "preview mode: the private backend remote or Pages target is not configured. Nothing was published.",
             }
-        from .pages_deploy import WORKFLOW_FILE, deploy_release, validate_destination
+        from .pages_deploy import WORKFLOW_FILE, track_release, validate_live
         from .release import publish_remote
+        from .persist import head_sha
         branch = config.get("pages_branch") or "site"
-        validate_repo = config["pages_repo"]
-        validate_destination(validate_repo, branch, "github-pages")
+        client = getattr(self.server, "github", None)
+        if client is None:
+            return {
+                "ok": False,
+                "published": False,
+                "status": "preview",
+                "simulated_pages": False,
+                "reason": "preview mode: no GitHub token is configured. Nothing was published.",
+            }
+        try:
+            validate_live(client, config["pages_repo"], branch, "github-pages", config["public_remote"])
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "published": False,
+                "status": "refused",
+                "simulated_pages": False,
+                "reason": str(exc),
+            }
 
         def deployer(path):
             import json as _json
             import os as _os
             release = _json.load(open(_os.path.join(_os.path.dirname(path), "release.json"), encoding="utf-8"))
-            client = getattr(self.server, "pages_client", None)
-            if client is None:
-                return {"ok": False, "release_id": release.get("release_id")}
-            result = deploy_release(
-                client, validate_repo, branch, "github-pages",
-                release["release_id"], release["catalog_sha"],
+            head = head_sha(self.server.public_root)
+            store = load_store(self._workspace())
+            outcome = track_release(
+                client, store.get("publication") or {}, config["pages_repo"], branch,
+                release["release_id"], release["catalog_sha"], head,
             )
-            result["simulated"] = True
-            return result
+            kind = outcome.get("kind")
+            pending = kind == "pending"
+            ok = kind == "success"
+            reason = outcome.get("reason")
+            if kind == "untracked":
+                ok = False
+                pending = False
+            return {
+                "ok": ok,
+                "pending": pending,
+                "release_id": release["release_id"],
+                "workflow_run_id": outcome.get("workflow_run_id"),
+                "pending_run": outcome.get("pending"),
+                "reason": reason,
+                "simulated": bool(client.simulated),
+            }
 
         result = publish_remote(
             self._workspace(), self.server.public_root, today=today,
             repo_root=self.server.repo_root, remote_url=config["public_remote"],
-            backend_remote=True, deployer=deployer,
+            backend_remote=True, deployer=deployer, branch=branch,
         )
-        if getattr(self.server, "pages_client", None) is not None:
-            result["simulated_pages"] = True
-            result["reason"] = (result.get("reason") or "deployment step finished") + " Simulated GitHub response; not a live Pages deployment."
         result["workflow"] = WORKFLOW_FILE
+        result["simulated_pages"] = bool(client.simulated and result.get("status") != "preview")
+        if client.simulated and result.get("status") in ("deployment_successful", "deployment_failed", "deployment_pending"):
+            result["reason"] = (result.get("reason") or result["status"]) + " Controlled test API; not a live Pages deployment."
         return result
 
 
@@ -280,10 +321,16 @@ def _parse_multipart(content_type, raw):
 def serve(workspace, host="127.0.0.1", port=8765, repo_root=None, public_root=None):
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("review server binds to loopback only (127.0.0.1)")
+    from .pages_deploy import GitHubClient, load_publication_config, resolve_token
     httpd = ThreadingHTTPServer((host, port), ReviewHandler)
     httpd.workspace = os.path.abspath(workspace)
     httpd.repo_root = repo_root
-    httpd.public_root = public_root
+    config = load_publication_config(httpd.workspace)
+    httpd.publication = config
+    httpd.public_root = public_root or config.get("public_root")
+    token = resolve_token(httpd.workspace)
+    httpd.github_token = token
+    httpd.github = GitHubClient(token, config.get("api_base")) if token and config.get("pages_repo") else None
     httpd.csrf = secrets.token_urlsafe(32)
     print(f"Round 1 reviewer on http://{host}:{port}/  workspace={httpd.workspace}")
     print("Loopback only. GitHub tokens are not loaded into this process's responses.")
