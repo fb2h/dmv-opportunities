@@ -447,6 +447,17 @@ def _new_id(program_id, cycle_label):
 
 CORRECTION_HEADERS = [
     "candidate_id",
+    "program_name",
+    "cycle_label",
+    "current_deadline",
+    "current_grades",
+    "current_pay",
+    "current_fee",
+    "current_city",
+    "current_state",
+    "current_mode",
+    "current_summary",
+    "current_official_url",
     "candidate_fingerprint",
     "deadline",
     "activity_start",
@@ -460,6 +471,7 @@ CORRECTION_HEADERS = [
     "summary",
     "official_url",
 ]
+CLEAR_WORDS = {"unknown", "remove", "removed", "clear"}
 
 CORRECTION_FIELDS = {
     "deadline", "activity_start", "activity_end", "grades", "pay", "fee",
@@ -467,13 +479,35 @@ CORRECTION_FIELDS = {
 }
 
 
+def _current_bits(program, offering):
+    locs = (offering or {}).get("loc") or [{}]
+    loc = locs[0] if locs else {}
+    deadlines = ((offering or {}).get("app") or {}).get("deadlines") or []
+    grades = ((offering or {}).get("grades") or {}).get("values") or []
+    return {
+        "program_name": (program or {}).get("name") or "",
+        "cycle_label": (offering or {}).get("cycle_label") or "",
+        "current_deadline": (deadlines[0].get("date") if deadlines else "") or "",
+        "current_grades": ", ".join(grades),
+        "current_pay": ((offering or {}).get("comp") or {}).get("raw") or ((offering or {}).get("comp") or {}).get("status") or "",
+        "current_fee": ((offering or {}).get("fee") or {}).get("raw") or ((offering or {}).get("fee") or {}).get("status") or "",
+        "current_city": loc.get("city") or "",
+        "current_state": loc.get("state") or "",
+        "current_mode": (offering or {}).get("mode") or "",
+        "current_summary": (offering or {}).get("summary") or "",
+        "current_official_url": (program or {}).get("program_url") or "",
+    }
+
+
 def correction_rows(store):
-    """Blank correction inputs for each pending candidate. Filling them is not approval."""
+    """Blank correction inputs beside the current values. Filling them is not approval."""
     rows = []
     for cand in store.get("candidates", {}).values():
         if cand.get("status") not in ("pending", "held"):
             continue
-        rows.append({
+        record = _proposed_record(store, cand) or {}
+        bits = _current_bits(record.get("program"), record.get("offering"))
+        row = {
             "candidate_id": cand["candidate_id"],
             "candidate_fingerprint": cand.get("material_facts_fingerprint") or "",
             "deadline": "",
@@ -487,7 +521,9 @@ def correction_rows(store):
             "mode": "",
             "summary": "",
             "official_url": "",
-        })
+        }
+        row.update(bits)
+        rows.append(row)
     return rows
 
 
@@ -515,16 +551,23 @@ def apply_correction_rows(store, records, now):
                 "reason": "stale correction row: this candidate changed after the workbook was downloaded. No revised candidate was created.",
             })
             continue
+        clears = []
+        usable = dict(rec)
+        for key in CORRECTION_FIELDS:
+            value = (rec.get(key) or "").strip()
+            if value.lower() in CLEAR_WORDS:
+                clears.append(key)
+                usable[key] = ""
         try:
-            fields = _fields(rec)
+            fields = _fields(usable)
         except ValueError as exc:
             results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": str(exc)})
             continue
         official = (rec.get("official_url") or "").strip()
-        if official and not official.startswith("http"):
+        if official and official.lower() not in CLEAR_WORDS and not official.startswith("http"):
             results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "official_url must start with http"})
             continue
-        if not fields and not official:
+        if not fields and not clears:
             continue
         proposed = _proposed_record(store, cand)
         if not proposed:
@@ -532,7 +575,8 @@ def apply_correction_rows(store, records, now):
             continue
         program = deepcopy(proposed["program"])
         offering = _update_offering(proposed["offering"], fields)
-        if official:
+        _apply_clears(program, offering, clears)
+        if official and official.lower() not in CLEAR_WORDS:
             program["program_url"] = official
         outcome = "material_change" if cand["offering_id"] in store.get("approved", {}) else "new_assignment"
         observation = {
@@ -560,6 +604,30 @@ def apply_correction_rows(store, records, now):
             "reason": "corrected candidate created; it is not approved until that new row is approved",
         })
     return results, corrected
+
+
+def _apply_clears(program, offering, clears):
+    for key in clears:
+        if key == "deadline":
+            app = offering.setdefault("app", {})
+            app["deadlines"] = []
+        elif key in ("activity_start", "activity_end"):
+            sched = offering.setdefault("sched", {})
+            sched.pop("start" if key == "activity_start" else "end", None)
+        elif key == "grades":
+            offering.pop("grades", None)
+        elif key == "pay":
+            offering["comp"] = {"status": "unknown"}
+        elif key == "fee":
+            offering["fee"] = {"status": "unknown"}
+        elif key in ("location", "state"):
+            offering.pop("loc", None)
+        elif key == "mode":
+            offering["mode"] = "unknown"
+        elif key == "summary":
+            offering["summary"] = ""
+        elif key == "official_url":
+            program["program_url"] = ""
 
 
 def _proposed_record(store, cand):

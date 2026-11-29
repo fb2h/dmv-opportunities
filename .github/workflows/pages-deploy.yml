@@ -1,0 +1,58 @@
+# Deploy one catalog release to GitHub Pages.
+# workflow_dispatch only. No push trigger and no schedule.
+# This job does not run for the production repository.
+name: Pages deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Catalog release id
+        required: true
+        type: string
+      catalog_sha:
+        description: SHA-256 of the catalog being deployed
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    if: ${{ github.repository != 'fb2h/dmv-opportunities' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject a run that does not match this release
+        run: |
+          python3 - << 'PY'
+          import json, os, sys
+          release = json.load(open("site/data/release.json", encoding="utf-8"))
+          if release.get("release_id") != os.environ["RELEASE_ID"]:
+              sys.exit("release id does not match this catalog")
+          if release.get("catalog_sha") != os.environ["CATALOG_SHA"]:
+              sys.exit("catalog sha does not match this catalog")
+          PY
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          CATALOG_SHA: ${{ inputs.catalog_sha }}
+      - name: Add the refresh date only inside the deployment artifact
+        run: |
+          python3 - << 'PY'
+          import json
+          release = json.load(open("site/data/release.json", encoding="utf-8"))
+          catalog = json.load(open("site/data/catalog.json", encoding="utf-8"))
+          catalog["refreshed_on"] = release["refreshed_on"]
+          json.dump(catalog, open("site/data/catalog.json", "w", encoding="utf-8"), indent=2)
+          open("site/data/catalog.json", "a", encoding="utf-8").write("\n")
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

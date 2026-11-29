@@ -34,9 +34,8 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
     store = load_store(workspace)
     generated_at = _stamp()
     release_id = f"release-{today.isoformat()}"
-    catalog, skipped = build_catalog_document(
-        store, today, generated_at, release_id=release_id, refreshed_on=today.isoformat(),
-    )
+    catalog, skipped = build_catalog_document(store, today, generated_at, release_id=release_id)
+    catalog.pop("refreshed_on", None)
     catalog["deployment_status"] = "catalog_generated"
     errors = validate_catalog(catalog)
     if errors:
@@ -61,8 +60,17 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
             with open(target, "wb") as fh:
                 fh.write(previous_bytes)
         return _fail(workspace, write.get("reason") or "catalog was not written", skipped)
+    release_meta = {
+        "release_id": release_id,
+        "catalog_sha": write.get("sha256"),
+        "refreshed_on": today.isoformat(),
+    }
+    release_path = os.path.join(os.path.dirname(target), "release.json")
+    with open(release_path, "w", encoding="utf-8") as fh:
+        json.dump(release_meta, fh, indent=2)
+        fh.write("\n")
     try:
-        _commit_public(public_root, target, release_id)
+        _commit_public(public_root, [target, release_path], release_id)
     except PersistError as exc:
         if previous_bytes is None:
             if os.path.exists(target):
@@ -93,15 +101,15 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
             "reason": f"public catalog written but the backend record was not saved: {exc}",
             "release_id": release_id,
             "output": target,
-            "refreshed_on": today.isoformat(),
+            "sha256": write.get("sha256"),
         }
     return {
         "ok": True,
-        "published": True,
+        "published": False,
+        "status": "catalog_generated",
         "release_id": release_id,
         "output": target,
         "sha256": write.get("sha256"),
-        "refreshed_on": today.isoformat(),
         "program_count": catalog["program_count"],
         "offering_count": catalog["offering_count"],
         "skipped": skipped,
@@ -168,26 +176,33 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
         confirmed = False
         failure = str(exc)
     else:
-        failure = None if confirmed else "deployment was not confirmed"
+        failure = None
+    if isinstance(confirmed, dict):
+        if not confirmed.get("ok") or confirmed.get("release_id") != prepared.get("release_id"):
+            failure = failure or "deployment was not confirmed for this release"
+            confirmed = False
     if not confirmed:
-        _set_status(workspace, "deployment_failed", error=failure)
-        return _status_result(False, "deployment_failed", failure or "deployment failed", recoverable=True)
+        _set_status(workspace, "deployment_failed", error=failure or "deployment was not confirmed")
+        return _status_result(False, "deployment_failed", failure or "deployment failed", recoverable=True, release_id=prepared.get("release_id"))
+    release_path = os.path.join(os.path.dirname(prepared["output"]), "release.json")
+    refreshed = json.load(open(release_path, encoding="utf-8"))["refreshed_on"]
+    catalog = json.loads(open(prepared["output"], encoding="utf-8").read())
+    catalog["refreshed_on"] = refreshed
     if deployed_site:
         os.makedirs(deployed_site, exist_ok=True)
-        target = os.path.join(deployed_site, "catalog.json")
-        with open(prepared["output"], "rb") as src, open(target, "wb") as dst:
-            dst.write(src.read())
+        with open(os.path.join(deployed_site, "catalog.json"), "w", encoding="utf-8") as fh:
+            json.dump(catalog, fh, indent=2)
+            fh.write("\n")
     store = load_store(workspace)
-    refreshed = (store.get("publication") or {}).get("last_published_at", "")[:10]
-    catalog = json.loads(open(prepared["output"], encoding="utf-8").read())
-    refreshed = catalog.get("refreshed_on") or refreshed
     store.setdefault("publication", {})
     store["publication"]["status"] = "deployment_successful"
     store["publication"]["refreshed_on"] = refreshed
+    store["publication"]["deployment_confirmed_at"] = _stamp()
+    store["publication"]["confirmed_release_id"] = prepared.get("release_id")
     store["publication"]["last_publication_error"] = None
     from .persist import save_store_transaction
     save_store_transaction(workspace, store, "review: deployment confirmed")
-    return _status_result(True, "deployment_successful", "deployment confirmed", refreshed_on=refreshed, output=prepared.get("output"))
+    return _status_result(True, "deployment_successful", "deployment confirmed", refreshed_on=refreshed, output=prepared.get("output"), release_id=prepared.get("release_id"))
 
 
 def _ensure_remote(public_root, remote_url):
@@ -213,7 +228,7 @@ def _set_status(workspace, status, error):
         pass
 
 
-def _status_result(ok, status, reason, recoverable=False, refreshed_on=None, output=None):
+def _status_result(ok, status, reason, recoverable=False, refreshed_on=None, output=None, release_id=None):
     return {
         "ok": ok,
         "published": status == "deployment_successful",
@@ -223,15 +238,16 @@ def _status_result(ok, status, reason, recoverable=False, refreshed_on=None, out
         "recoverable": recoverable,
         "refreshed_on": refreshed_on,
         "output": output,
+        "release_id": release_id,
     }
 
 
-def _commit_public(public_root, target, release_id):
+def _commit_public(public_root, targets, release_id):
     if not os.path.isdir(os.path.join(public_root, ".git")):
         return
-    rel = os.path.relpath(target, public_root)
+    rels = [os.path.relpath(target, public_root) for target in targets]
     from .persist import run_git
-    run_git(public_root, "add", "--", rel)
+    run_git(public_root, "add", "--", *rels)
     staged = run_git(public_root, "diff", "--cached", "--name-only")
     if not staged.stdout.strip():
         return

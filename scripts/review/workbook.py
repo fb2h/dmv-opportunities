@@ -34,12 +34,31 @@ from .source_review import (
 from .xlsxutil import read_xlsx, write_xlsx
 
 HEADERS = [
+    "program_name",
+    "organization",
+    "cycle_label",
+    "opportunity_type",
+    "application_status",
+    "deadline",
+    "activity_start",
+    "activity_end",
+    "grades",
+    "age",
+    "pay",
+    "fee",
+    "city",
+    "state",
+    "mode",
+    "summary",
+    "official_url",
+    "changes",
+    "conflict",
+    "why_review",
+    "Decision",
+    "Review notes",
     "candidate_id",
     "program_id",
     "offering_id",
-    "program_name",
-    "cycle_label",
-    "why_review",
     "official_links",
     "excerpts",
     "old_material_facts",
@@ -50,8 +69,6 @@ HEADERS = [
     "approved_baseline_fingerprint",
     "store_seq",
     "export_row_sha256",
-    "Decision",
-    "Review notes",
 ]
 
 EDITABLE = {"Decision", "Review notes"}
@@ -95,12 +112,34 @@ def export_workbook(store, path=None):
             why = "Previously held. " + why
         if cand.get("monitor_conflict"):
             why = "Official sources conflict; do not treat either statement as the only one. " + why
+        plain = _plain(proposed_program, proposed_offering)
+        previous = _plain(old_program, old_offering) if old_program else {}
+        conflict = _conflict_text(store, pid, oid)
+        if conflict:
+            why = "Conflict needs review. " + why
         rec = {
             "candidate_id": cand["candidate_id"],
             "program_id": pid,
             "offering_id": oid,
-            "program_name": proposed_program.get("name") or "",
-            "cycle_label": proposed_offering.get("cycle_label") or "",
+            "program_name": plain.get("program_name") or "",
+            "organization": plain.get("organization") or "",
+            "cycle_label": plain.get("cycle_label") or "",
+            "opportunity_type": plain.get("opportunity_type") or "",
+            "application_status": plain.get("application_status") or "",
+            "deadline": plain.get("deadline") or "",
+            "activity_start": plain.get("activity_start") or "",
+            "activity_end": plain.get("activity_end") or "",
+            "grades": plain.get("grades") or "",
+            "age": plain.get("age") or "",
+            "pay": plain.get("pay") or "",
+            "fee": plain.get("fee") or "",
+            "city": plain.get("city") or "",
+            "state": plain.get("state") or "",
+            "mode": plain.get("mode") or "",
+            "summary": plain.get("summary") or "",
+            "official_url": plain.get("official_url") or "",
+            "changes": _changes(previous, plain),
+            "conflict": conflict,
             "why_review": why,
             "official_links": "\n".join(cand.get("official_links") or []),
             "excerpts": "\n".join(cand.get("excerpts") or []),
@@ -118,19 +157,22 @@ def export_workbook(store, path=None):
         rows.append([rec.get(h, "") for h in HEADERS])
 
     instructions = [
-        ["Review instructions"],
-        ["Edit only the Decision and Review notes columns."],
+        ["Review sheet"],
+        ["Read the columns from Program name through Review notes."],
         ["Decision values: Approve, Reject, Hold. An empty Decision is not approval."],
-        ["Do not edit facts, IDs, or fingerprints. Edited fact cells are ignored."],
-        ["Each row is one candidate offering revision. The importer never replaces the master with this file."],
-        ["Private review notes stay on this machine and are not written to git."],
-        ["Source changes sheet: choose one Action and fill only the facts you can support."],
-        ["Actions: No material change; Update existing opportunity; Add new annual cycle or opportunity; Hold; Report or replace unusable source."],
-        ["Enter a changed city and its state together. A new city clears the old street, ZIP, and coordinates."],
+        ["Do not edit the fact columns on this sheet. A changed fact belongs on Corrections."],
+        ["Columns after Review notes are technical. Leave them unchanged. A mismatched fingerprint is rejected."],
+        ["A conflict note means Excel and GitHub disagreed. It does not verify either value."],
+        ["Corrections sheet"],
+        ["The current columns show the stored fact. Type a replacement only where it is wrong."],
+        ["A blank correction leaves that fact unchanged."],
+        ["Type unknown, remove, or clear to remove that fact where the system supports it."],
+        ["A correction creates a new candidate. It does not approve it. Download again and approve that new row."],
+        ["Enter a corrected city and its state together."],
+        ["Source changes sheet"],
+        ["Use it when a monitored page changed. Actions: No material change; Update existing opportunity; Add new annual cycle or opportunity; Hold; Report or replace unusable source."],
         ["An update creates a candidate. It is not approved until the Review sheet says Approve."],
         ["If the page changes after you download this file, that row is stale and creates no candidate."],
-        ["Corrections sheet: fill only the facts that are wrong. That creates a new candidate. It does not approve it."],
-        ["Enter a corrected city and state together. Approve the new row on a later download."],
     ]
     source = [SOURCE_HEADERS]
     for rec in source_rows(store):
@@ -138,13 +180,127 @@ def export_workbook(store, path=None):
     corrections = [CORRECTION_HEADERS]
     for rec in correction_rows(store):
         corrections.append([rec.get(header, "") for header in CORRECTION_HEADERS])
+    conflicts = [[
+        "program_id", "program_name", "offering_id", "field", "excel_value", "github_value",
+        "source", "evidence", "candidate_id", "resolution",
+    ]]
+    for item in store.get("conflicts") or []:
+        conflicts.append([
+            item.get("program_id") or "",
+            (store.get("programs") or {}).get(item.get("program_id") or {}, {}).get("name") or "",
+            item.get("offering_id") or "",
+            item.get("field") or "",
+            item.get("excel") or "",
+            item.get("github") or "",
+            _conflict_source(store, item.get("program_id")),
+            _conflict_evidence(store, item.get("program_id")),
+            _conflict_candidate(store, item.get("program_id"), item.get("offering_id")),
+            "unresolved",
+        ])
     data = write_xlsx([
         ("Review", rows),
         ("Source changes", source),
         ("Corrections", corrections),
+        ("Conflicts", conflicts),
         ("Instructions", instructions),
     ], path=path)
     return data, len(rows) - 1
+
+
+def _plain(program, offering):
+    if not program:
+        return {}
+    offering = offering or {}
+    loc = (offering.get("loc") or [{}])[0]
+    deadlines = (offering.get("app") or {}).get("deadlines") or []
+    sched = offering.get("sched") or {}
+    grades = (offering.get("grades") or {}).get("values") or []
+    age = offering.get("age") or {}
+    age_text = ""
+    if age.get("min") or age.get("max"):
+        age_text = f"{age.get('min') or ''}-{age.get('max') or ''}".strip("-")
+    elif age.get("raw"):
+        age_text = age.get("raw")
+    return {
+        "program_name": program.get("name") or "",
+        "organization": program.get("org") or "",
+        "cycle_label": offering.get("cycle_label") or "",
+        "opportunity_type": ", ".join(offering.get("types") or []),
+        "application_status": (offering.get("app") or {}).get("status") or "",
+        "deadline": (deadlines[0].get("date") or deadlines[0].get("raw") or "") if deadlines else "",
+        "activity_start": (sched.get("start") or {}).get("date") or sched.get("start_raw") or "",
+        "activity_end": (sched.get("end") or {}).get("date") or sched.get("end_raw") or "",
+        "grades": ", ".join(grades),
+        "age": age_text,
+        "pay": _money(offering.get("comp"), "Unpaid"),
+        "fee": _money(offering.get("fee"), "No fee"),
+        "city": loc.get("city") or "",
+        "state": loc.get("state") or "",
+        "mode": offering.get("mode") or "",
+        "summary": offering.get("summary") or "",
+        "official_url": program.get("program_url") or "",
+    }
+
+
+def _money(block, none_label):
+    block = block or {}
+    if block.get("status") == "none":
+        return none_label
+    if block.get("status") in ("unknown", "not_mentioned", None, ""):
+        return "Not stated" if block.get("status") != "unknown" else "Unknown"
+    items = block.get("items") or []
+    if items:
+        raw = items[0].get("raw")
+        if raw:
+            return raw
+        if items[0].get("min") is not None:
+            return str(items[0].get("min"))
+    return block.get("raw") or block.get("status") or ""
+
+
+def _changes(old, new):
+    if not old:
+        return "No approved version yet. The columns show the stored facts."
+    lines = []
+    for key in ("deadline", "activity_start", "activity_end", "grades", "pay", "fee", "city", "state", "mode", "summary"):
+        if (old.get(key) or "") != (new.get(key) or ""):
+            lines.append(f"{key}: {old.get(key) or 'blank'} → {new.get(key) or 'blank'}")
+    return "\n".join(lines)
+
+
+def _conflict_text(store, program_id, offering_id):
+    fields = []
+    for item in store.get("conflicts") or []:
+        if item.get("program_id") != program_id:
+            continue
+        if item.get("offering_id") and item.get("offering_id") != offering_id:
+            continue
+        fields.append(item.get("field") or "field")
+    if not fields:
+        return ""
+    return "Excel and GitHub differ: " + ", ".join(fields)
+
+
+def _conflict_source(store, program_id):
+    program = (store.get("programs") or {}).get(program_id) or {}
+    urls = [src.get("url") for src in program.get("sources") or [] if src.get("url")]
+    return urls[0] if urls else program.get("program_url") or ""
+
+
+def _conflict_evidence(store, program_id):
+    saved = ((store.get("private_unmapped") or {}).get(program_id) or {}).get("evidence") or []
+    if not saved:
+        return ""
+    quote = (saved[0] or {}).get("quote") or ""
+    return quote[:180]
+
+
+def _conflict_candidate(store, program_id, offering_id):
+    for cand in (store.get("candidates") or {}).values():
+        if cand.get("program_id") == program_id and (not offering_id or cand.get("offering_id") == offering_id):
+            if cand.get("status") in ("pending", "held"):
+                return cand.get("candidate_id") or ""
+    return ""
 
 
 def _norm_decision(value):

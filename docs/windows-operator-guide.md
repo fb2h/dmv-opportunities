@@ -7,11 +7,11 @@ Ordinary work does not use Git, Python edits, or a chatbot.
 1. Start the review application by double-clicking `scripts\start_review.bat`.
 2. Open `http://127.0.0.1:8765/` and click **Download review Excel**.
 3. Review each row. Use Approve, Reject, or Hold only for the facts already in that row.
-4. To fix a fact, use the **Corrections** sheet. Fill only the wrong fields. A city and its state go together. Leave unknown facts blank.
+4. To fix a fact, use the **Corrections** sheet. A blank cell leaves that fact as it is. Type the replacement when it is wrong. Type `unknown` to clear a fact the page does not state. A city and its state go together.
 5. Save the file and click **Upload and apply decisions**.
 6. If you corrected a fact, download the workbook again. Approve that new row. A correction is not itself an approval.
 7. Click **Publish or retry**.
-8. Read the publication status. "Deployment successful" is the only status that refreshes the public directory. A failure keeps your approvals and the last working site. Click **Publish or retry** again. Do not re-enter the decisions.
+8. Read the publication status. Only "Deployment successful" refreshes the public directory. "Preview" means the Pages target is not configured. A failure keeps your approvals and the last working site. Click **Publish or retry** again. Do not re-enter the decisions.
 
 ## One-time setup
 
@@ -23,4 +23,5 @@ Someone else does this once. It is not part of a normal review.
 4. The private folder's Git remote is the private backend. The public folder's remote is the website repository.
 5. Authentication belongs in Git or GitHub Actions on that private repository, not in the workbook and not in the browser page.
 6. Live nightly checking stays off until the owner sets `PRIVATE_MONITOR` on the private repository. The public repository has no nightly schedule.
-7. A real GitHub Pages deployment needs an owner-approved non-production target and a token stored outside this repository. Until that exists, the page can transfer a catalog but it will not say the deployment succeeded.
+7. The private backend and the nightly check both use the branch `review-backend`. Do not force-push it.
+8. A real GitHub Pages deployment needs an owner-approved repository that is not `fb2h/dmv-opportunities`, the environment `github-pages`, and a token stored outside this repository. The smoke test is: dispatch **Pages deploy** with the release id and catalog SHA from `site/data/release.json`, then confirm the run name is Pages deploy and those two inputs match. Until that succeeds, the review page must not say the directory was published.

@@ -139,6 +139,7 @@ class Runner:
         self.r3_corrections()
         self.r3_remote_monitor()
         self.r3_remote_publish()
+        self.r3_buttons()
         self.r3_10(report)
         passed = sum(1 for item in self.results if item["ok"])
         failed = len(self.results) - passed
@@ -478,6 +479,126 @@ class Runner:
             and load_store(str(ws))["publication"].get("refreshed_on") == "2026-06-20",
             str(failed_store["publication"].get("refreshed_on")),
         )
+
+    def r3_buttons(self):
+        from review import BACKEND_BRANCH
+        from review.pages_deploy import SimulatedGitHub, confirm_run
+        book = self.tmp / "master.xlsx"
+        store, _report = migrate_master(str(book), program_dir=str(self.tmp / "programs"))
+        remote = self.tmp / "button-backend.git"
+        subprocess.run(["git", "init", "--bare", "-b", BACKEND_BRANCH, str(remote)], check=True, capture_output=True)
+        ws = Path(init_isolated_workspace(str(self.tmp / "r3btn"), store, branch=BACKEND_BRANCH)["workspace"])
+        git(ws, "remote", "add", "origin", str(remote))
+        git(ws, "push", "-u", "origin", BACKEND_BRANCH)
+        public = self.tmp / "button-public"
+        init_public(public)
+        bare = self.tmp / "button-pages.git"
+        subprocess.run(["git", "init", "--bare", "-b", "site", str(bare)], check=True, capture_output=True)
+        git(public, "remote", "add", "origin", str(bare))
+        git(public, "push", "-u", "origin", "site")
+        client = SimulatedGitHub(succeed=False)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), ReviewHandler)
+        httpd.workspace = str(ws)
+        httpd.repo_root = str(ROOT)
+        httpd.public_root = str(public)
+        httpd.csrf = "csrf-buttons"
+        httpd.publication = {
+            "backend_remote": True,
+            "public_remote": str(bare),
+            "pages_repo": "example/nonprod-pages",
+            "pages_branch": "site",
+        }
+        httpd.pages_client = client
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        port = httpd.server_address[1]
+        try:
+            downloaded = urlopen(f"http://127.0.0.1:{port}/download").read()
+            sheets = read_xlsx(downloaded)
+            river = next(row for row in sheets["Review"] if row["offering_id"] == "off-river-2627")
+            self.check(
+                "R3-17",
+                "The downloaded workbook has readable columns and a conflict flag",
+                river.get("pay") and "{" not in river["pay"] and river.get("conflict") and len(sheets["Conflicts"]) >= 1,
+                river.get("pay"),
+            )
+            cid = river["candidate_id"]
+            correction_table = [list(sheets["Corrections"][0].keys())]
+            for item in sheets["Corrections"]:
+                if item["candidate_id"] == cid:
+                    item["deadline"] = "2026-05-01"
+                    item["pay"] = "unknown"
+                correction_table.append(list(item.values()))
+            review_table = [list(sheets["Review"][0].keys())] + [list(item.values()) for item in sheets["Review"]]
+            payload = write_xlsx([("Review", review_table), ("Corrections", correction_table)])
+            result = self._post_xlsx(port, "/upload", payload)
+            created = next(item for item in result["results"] if item.get("status") == "candidate_created")
+            new_id = created["new_candidate_id"]
+            again = urlopen(f"http://127.0.0.1:{port}/download").read()
+            review = read_xlsx(again)["Review"]
+            for item in review:
+                item["Decision"] = "Approve" if item["candidate_id"] == new_id else ""
+            approved = write_xlsx([
+                ("Review", [list(review[0].keys())] + [list(item.values()) for item in review]),
+                ("Corrections", [list(read_xlsx(again)["Corrections"][0].keys())]),
+            ])
+            saved = self._post_xlsx(port, "/upload", approved)
+            failed = self._post_form(port, "/publish")
+            client.succeed = True
+            retried = self._post_form(port, "/publish")
+            wrong = confirm_run(
+                {"conclusion": "success", "name": "Pages deploy", "inputs": {"release_id": "other", "catalog_sha": "0"}},
+                failed.get("release_id") or "release",
+                "abc",
+            )
+            final = load_store(str(ws))
+            offering = final["offerings"]["off-river-2627"]
+            self.check(
+                "R3-18",
+                "The button endpoints correct, approve, transfer, and retry a deployment",
+                result.get("site_published") is False
+                and saved.get("backend_pushed") is True
+                and "off-river-2627" in final["approved"]
+                and offering["app"]["deadlines"][0]["date"] == "2026-05-01"
+                and offering["comp"]["status"] == "unknown"
+                and offering.get("grades", {}).get("values")
+                and failed.get("status") == "deployment_failed"
+                and failed.get("published") is False
+                and "refreshed_on" not in json.loads((public / "site" / "data" / "catalog.json").read_text())
+                and retried.get("status") == "deployment_successful"
+                and retried.get("simulated_pages") is True
+                and wrong is False
+                and client.calls,
+                f"fail={failed.get('status')} retry={retried.get('status')} {failed.get('reason')}",
+            )
+        finally:
+            httpd.shutdown()
+
+    def _post_xlsx(self, port, path, payload):
+        boundary = "----r3buttons"
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\ncsrf-buttons\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"workbook\"; filename=\"review.xlsx\"\r\n"
+            "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+        ).encode() + payload + f"\r\n--{boundary}--\r\n".encode()
+        req = Request(
+            f"http://127.0.0.1:{port}{path}", data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "X-CSRF-Token": "csrf-buttons"},
+        )
+        return json.loads(urlopen(req).read().decode("utf-8"))
+
+    def _post_form(self, port, path):
+        body = b"csrf=csrf-buttons&today=2026-06-20"
+        req = Request(
+            f"http://127.0.0.1:{port}{path}", data=body, method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "X-CSRF-Token": "csrf-buttons"},
+        )
+        try:
+            return json.loads(urlopen(req).read().decode("utf-8"))
+        except Exception as exc:
+            if hasattr(exc, "read"):
+                return json.loads(exc.read().decode("utf-8"))
+            raise
 
     def r3_10(self, report):
         problems = []

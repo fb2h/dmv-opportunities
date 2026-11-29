@@ -14,7 +14,8 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from .persist import PersistError, head_sha, save_store_transaction, sync_from_authoritative
+from . import BACKEND_BRANCH
+from .persist import PersistError, current_branch, head_sha, push_ff_only, save_store_transaction, sync_from_authoritative
 from .publish import publish_test_catalog
 from .store import load_notes, load_store, save_notes
 from .workbook import export_workbook, import_workbook, summarize_results
@@ -142,24 +143,21 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if self.path == "/publish":
             today = fields.get("today") or None
             try:
-                if self.server.public_root:
-                    from .release import publish_remote
-                    result = publish_remote(
-                        self._workspace(), self.server.public_root, today=today,
-                        repo_root=self.server.repo_root, backend_remote=False, deployer=None,
-                    )
-                else:
-                    result = publish_test_catalog(self._workspace(), today=today, repo_root=self.server.repo_root)
-                self._json(200 if result.get("ok") else 400, result)
+                result = self._publish(today)
+                self._json(200 if result.get("published") else 400, result)
             except PersistError as exc:
-                self._json(409 if exc.concurrent else 400, {"ok": False, "reason": str(exc)})
+                self._json(409 if exc.concurrent else 400, {"ok": False, "published": False, "reason": str(exc)})
+            except ValueError as exc:
+                self._json(400, {"ok": False, "published": False, "status": "preview", "reason": str(exc)})
             return
         self._json(404, {"ok": False, "reason": "unknown action"})
 
+    def _publication(self):
+        return getattr(self.server, "publication", None) or {}
+
     def _import_bytes(self, data):
         sync = sync_from_authoritative(self._workspace())
-        if not sync.get("ok"):
-            return {"ok": False, "step": "sync", **sync}
+        sync_failed = not sync.get("ok")
         store = load_store(self._workspace())
         notes = load_notes(self._workspace())
         expected = head_sha(self._workspace())
@@ -170,16 +168,77 @@ class ReviewHandler(BaseHTTPRequestHandler):
             "review: apply workbook decisions (decision-saved, not site-published)",
             expected_head=expected,
         )
+        pushed = False
+        push_error = None
+        config = self._publication()
+        if sync_failed:
+            push_error = sync.get("reason") or "the private backend could not be synchronized"
+        elif config.get("backend_remote"):
+            if current_branch(self._workspace()) != BACKEND_BRANCH:
+                push_error = f"this workspace is not on the backend branch {BACKEND_BRANCH}"
+            else:
+                try:
+                    push_ff_only(self._workspace())
+                    pushed = True
+                except PersistError as exc:
+                    push_error = str(exc)
+        note = "Decisions are saved on this computer and were not published."
+        if sync_failed or push_error:
+            note = "Decisions are saved on this computer. The private backend was not updated: " + (push_error or "")
         return {
             "ok": True,
             "sync": sync,
+            "sync_failed": sync_failed,
             "commit": commit,
             "counts": summarize_results(results),
             "results": results,
             "decision_saved": True,
+            "backend_pushed": pushed,
             "site_published": False,
-            "note": "Accepted decisions are saved in the isolated workspace. Publish is a separate action. Review notes were not committed.",
+            "note": note.strip(),
         }
+
+
+    def _publish(self, today):
+        config = self._publication()
+        if not self.server.public_root or not config.get("public_remote") or not config.get("pages_repo"):
+            return {
+                "ok": False,
+                "published": False,
+                "status": "preview",
+                "simulated_pages": False,
+                "reason": "preview mode: the private backend remote or Pages target is not configured. Nothing was published.",
+            }
+        from .pages_deploy import WORKFLOW_FILE, deploy_release, validate_destination
+        from .release import publish_remote
+        branch = config.get("pages_branch") or "site"
+        validate_repo = config["pages_repo"]
+        validate_destination(validate_repo, branch, "github-pages")
+
+        def deployer(path):
+            import json as _json
+            import os as _os
+            release = _json.load(open(_os.path.join(_os.path.dirname(path), "release.json"), encoding="utf-8"))
+            client = getattr(self.server, "pages_client", None)
+            if client is None:
+                return {"ok": False, "release_id": release.get("release_id")}
+            result = deploy_release(
+                client, validate_repo, branch, "github-pages",
+                release["release_id"], release["catalog_sha"],
+            )
+            result["simulated"] = True
+            return result
+
+        result = publish_remote(
+            self._workspace(), self.server.public_root, today=today,
+            repo_root=self.server.repo_root, remote_url=config["public_remote"],
+            backend_remote=True, deployer=deployer,
+        )
+        if getattr(self.server, "pages_client", None) is not None:
+            result["simulated_pages"] = True
+            result["reason"] = (result.get("reason") or "deployment step finished") + " Simulated GitHub response; not a live Pages deployment."
+        result["workflow"] = WORKFLOW_FILE
+        return result
 
 
 def _parse_multipart(content_type, raw):
