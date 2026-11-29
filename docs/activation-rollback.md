@@ -17,7 +17,7 @@ Do not turn these on until the owner says to. This branch does not activate them
 3. Ryan reviews pending rows. Do not bulk-approve.
 4. Publish once to a non-production checkout and look at the site.
 5. Only then allow the public catalog file to be updated by the release step.
-6. Only then add a schedule to the nightly workflow in the private repository, not in this public one.
+6. Only then set `PRIVATE_MONITOR` to enabled on the private repository and give that workflow permission to push. Do not add a schedule to the public repository. A real Pages deployment still needs an owner-approved target and a token stored outside the repository. Until a deployment is confirmed, the refresh date does not move.
 
 ## Roll back
 

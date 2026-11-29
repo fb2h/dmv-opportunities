@@ -13,6 +13,7 @@ async function refreshStatus() {
     ["Decision saved at", data.decision_saved_at || "not yet"],
     ["Last published release", data.last_published_release_id || "not published"],
     ["Directory refreshed", data.refreshed_on || "not published"],
+    ["Publication status", data.publication_status || "approval_saved_locally"],
     ["Last publication error", data.last_publication_error || "none"],
   ];
   for (const [k, v] of rows) {

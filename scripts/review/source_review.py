@@ -445,6 +445,130 @@ def _new_id(program_id, cycle_label):
     return f"{program_id}--{slug}"[:80]
 
 
+CORRECTION_HEADERS = [
+    "candidate_id",
+    "candidate_fingerprint",
+    "deadline",
+    "activity_start",
+    "activity_end",
+    "grades",
+    "pay",
+    "fee",
+    "location",
+    "state",
+    "mode",
+    "summary",
+    "official_url",
+]
+
+CORRECTION_FIELDS = {
+    "deadline", "activity_start", "activity_end", "grades", "pay", "fee",
+    "location", "state", "mode", "summary", "official_url",
+}
+
+
+def correction_rows(store):
+    """Blank correction inputs for each pending candidate. Filling them is not approval."""
+    rows = []
+    for cand in store.get("candidates", {}).values():
+        if cand.get("status") not in ("pending", "held"):
+            continue
+        rows.append({
+            "candidate_id": cand["candidate_id"],
+            "candidate_fingerprint": cand.get("material_facts_fingerprint") or "",
+            "deadline": "",
+            "activity_start": "",
+            "activity_end": "",
+            "grades": "",
+            "pay": "",
+            "fee": "",
+            "location": "",
+            "state": "",
+            "mode": "",
+            "summary": "",
+            "official_url": "",
+        })
+    return rows
+
+
+def apply_correction_rows(store, records, now):
+    """A filled correction creates one new candidate. It does not approve anything."""
+    results = []
+    corrected = set()
+    for idx, rec in enumerate(records, start=2):
+        cid = (rec.get("candidate_id") or "").strip()
+        if not cid or not any((rec.get(field) or "").strip() for field in CORRECTION_FIELDS):
+            continue
+        cand = (store.get("candidates") or {}).get(cid)
+        if not cand:
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "unknown candidate_id"})
+            continue
+        if cand.get("status") not in ("pending", "held"):
+            results.append({"row": idx, "candidate_id": cid, "status": "stale", "reason": f"candidate is {cand.get('status')}, not outstanding"})
+            continue
+        exported = (rec.get("candidate_fingerprint") or "").strip()
+        if not exported or exported != (cand.get("material_facts_fingerprint") or ""):
+            results.append({
+                "row": idx,
+                "candidate_id": cid,
+                "status": "stale",
+                "reason": "stale correction row: this candidate changed after the workbook was downloaded. No revised candidate was created.",
+            })
+            continue
+        try:
+            fields = _fields(rec)
+        except ValueError as exc:
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": str(exc)})
+            continue
+        official = (rec.get("official_url") or "").strip()
+        if official and not official.startswith("http"):
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "official_url must start with http"})
+            continue
+        if not fields and not official:
+            continue
+        proposed = _proposed_record(store, cand)
+        if not proposed:
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "proposed revision missing"})
+            continue
+        program = deepcopy(proposed["program"])
+        offering = _update_offering(proposed["offering"], fields)
+        if official:
+            program["program_url"] = official
+        outcome = "material_change" if cand["offering_id"] in store.get("approved", {}) else "new_assignment"
+        observation = {
+            "observation_id": f"obs-correct-{cid}",
+            "program_id": cand["program_id"],
+            "offering_id": cand["offering_id"],
+            "source_id": "operator-correction",
+            "observed_at": now,
+            "outcome": outcome,
+            "source_authority": "unknown",
+            "extracted_text": fields.get("summary") or offering.get("summary") or "",
+            "official_links": [official or program.get("program_url") or ""],
+            "excerpts": [fields.get("summary") or "Operator corrected stored facts."],
+        }
+        staged = stage_observation(store, observation, program, offering, now=now)
+        if not staged.get("candidate_id"):
+            results.append({"row": idx, "candidate_id": cid, "status": "no_change", "reason": staged.get("reason") or "correction matches the stored revision"})
+            continue
+        corrected.add(cid)
+        results.append({
+            "row": idx,
+            "candidate_id": cid,
+            "status": "candidate_created",
+            "new_candidate_id": staged["candidate_id"],
+            "reason": "corrected candidate created; it is not approved until that new row is approved",
+        })
+    return results, corrected
+
+
+def _proposed_record(store, cand):
+    for rev in store.get("revisions") or []:
+        if rev.get("revision_id") == cand.get("proposed_revision_id"):
+            return rev.get("record")
+    return None
+
+
 def mark_source_review_approved(store, candidate_id, now):
     for item in store.get("source_reviews") or []:
         if item.get("candidate_id") == candidate_id and item.get("status") != "resolved":

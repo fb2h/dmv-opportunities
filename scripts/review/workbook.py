@@ -23,8 +23,11 @@ from .store import (
     validate_store,
 )
 from .source_review import (
+    CORRECTION_HEADERS,
     SOURCE_HEADERS,
+    apply_correction_rows,
     apply_source_rows,
+    correction_rows,
     mark_source_review_approved,
     source_rows,
 )
@@ -126,11 +129,21 @@ def export_workbook(store, path=None):
         ["Enter a changed city and its state together. A new city clears the old street, ZIP, and coordinates."],
         ["An update creates a candidate. It is not approved until the Review sheet says Approve."],
         ["If the page changes after you download this file, that row is stale and creates no candidate."],
+        ["Corrections sheet: fill only the facts that are wrong. That creates a new candidate. It does not approve it."],
+        ["Enter a corrected city and state together. Approve the new row on a later download."],
     ]
     source = [SOURCE_HEADERS]
     for rec in source_rows(store):
         source.append([rec.get(header, "") for header in SOURCE_HEADERS])
-    data = write_xlsx([("Review", rows), ("Source changes", source), ("Instructions", instructions)], path=path)
+    corrections = [CORRECTION_HEADERS]
+    for rec in correction_rows(store):
+        corrections.append([rec.get(header, "") for header in CORRECTION_HEADERS])
+    data = write_xlsx([
+        ("Review", rows),
+        ("Source changes", source),
+        ("Corrections", corrections),
+        ("Instructions", instructions),
+    ], path=path)
     return data, len(rows) - 1
 
 
@@ -149,7 +162,9 @@ def import_workbook(store, data, notes=None, now=None, assign_directory_year=Tru
     records = sheets.get("Review") or []
     seen = {}
     working = store
-    results = apply_source_rows(working, sheets.get("Source changes") or [], now)
+    correction_results, corrected = apply_correction_rows(working, sheets.get("Corrections") or [], now)
+    results = list(correction_results)
+    results.extend(apply_source_rows(working, sheets.get("Source changes") or [], now))
 
     for idx, rec in enumerate(records, start=2):
         cid = (rec.get("candidate_id") or "").strip()
@@ -163,6 +178,14 @@ def import_workbook(store, data, notes=None, now=None, assign_directory_year=Tru
             continue
         if cid:
             seen[cid] = True
+        if cid and cid in corrected:
+            results.append({
+                "row": idx,
+                "candidate_id": cid,
+                "status": "not_approved",
+                "reason": "a factual correction created a new candidate. That revision is not approved. Download the workbook and approve the new row.",
+            })
+            continue
         result = _apply_row(working, rec, row_number=idx, now=now, assign_directory_year=assign_directory_year)
         if rec.get("Review notes") and cid and result["status"] in ("accepted", "held", "rejected", "already_applied", "no_decision"):
             notes.setdefault("by_candidate_id", {})[cid] = rec.get("Review notes")

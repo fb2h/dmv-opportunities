@@ -88,6 +88,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 "last_published_release_id": pub.get("last_published_release_id"),
                 "last_published_at": pub.get("last_published_at"),
                 "refreshed_on": pub.get("refreshed_on"),
+                "publication_status": pub.get("status") or "approval_saved_locally",
                 "last_publication_error": pub.get("last_publication_error"),
                 "decision_saved_is_not_published": pub.get("decision_saved_at") and pub.get("last_published_at") != pub.get("decision_saved_at"),
             })
@@ -142,10 +143,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
             today = fields.get("today") or None
             try:
                 if self.server.public_root:
-                    from .release import release_to_checkout
-                    result = release_to_checkout(
+                    from .release import publish_remote
+                    result = publish_remote(
                         self._workspace(), self.server.public_root, today=today,
-                        repo_root=self.server.repo_root, expected_head=head_sha(self._workspace()),
+                        repo_root=self.server.repo_root, backend_remote=False, deployer=None,
                     )
                 else:
                     result = publish_test_catalog(self._workspace(), today=today, repo_root=self.server.repo_root)

@@ -8,6 +8,7 @@ Do not commit the workbook or the resulting store when it contains private rows.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from copy import deepcopy
@@ -277,6 +278,7 @@ def migrate_master(path, program_dir=None, now="2026-09-08T00:00:00Z"):
     historical = 0
     candidates = 0
     skipped_no_url = 0
+    publish_ids = []
     for rec in offerings:
         oid = (rec.get("Offering ID") or "").strip()
         pid = (rec.get("Program ID") or "").strip()
@@ -297,21 +299,27 @@ def migrate_master(path, program_dir=None, now="2026-09-08T00:00:00Z"):
         if not url.startswith("http"):
             skipped_no_url += 1
             continue
-        observation = {
-            "observation_id": f"obs-import-{oid}",
-            "program_id": pid,
-            "offering_id": oid,
-            "source_id": rec.get("Source ID") or f"{pid}-master",
-            "observed_at": now,
-            "outcome": "new_assignment",
-            "source_authority": "unknown",
-            "extracted_text": offering.get("summary") or program.get("name") or "",
-            "official_links": [url],
-            "excerpts": [offering.get("summary") or "Stored facts from the master database."],
-        }
-        staged = stage_observation(store, observation, deepcopy(program), deepcopy(offering), now=now)
-        if staged.get("candidate_id"):
+        publish_ids.append(oid)
+    github_report = _import_github(store, program_dir, set(publish_ids), now)
+    queued_ids = set()
+    for oid in publish_ids:
+        offering = store["offerings"][oid]
+        program = store["programs"][offering["program_id"]]
+        if _queue(store, program, offering, program.get("program_url") or "", now):
             candidates += 1
+            queued_ids.add(oid)
+    excel_oids = set(seen_offerings)
+    for oid, offering in list(store["offerings"].items()):
+        if oid in queued_ids or oid in publish_ids or (oid in excel_oids and oid not in publish_ids):
+            continue
+        if not _eligible(offering):
+            continue
+        program = store["programs"].get(offering.get("program_id"))
+        if not program:
+            continue
+        if _queue(store, program, offering, program.get("program_url") or "", now):
+            candidates += 1
+            github_report["github_candidates"] += 1
     report = {
         "excel_programs": len(excel_ids),
         "excel_offerings": len(seen_offerings),
@@ -327,8 +335,200 @@ def migrate_master(path, program_dir=None, now="2026-09-08T00:00:00Z"):
         "publishable_without_url": skipped_no_url,
         "approved_by_migration": len(store.get("approved") or {}),
         "memberships_assigned": len(store.get("memberships") or {}),
+        "union_program_ids": len(store.get("programs") or {}),
+        "conflicts": len(store.get("conflicts") or []),
+        "private_unmapped_programs": len(store.get("private_unmapped") or {}),
+        "github_offerings_imported": github_report["github_offerings"],
+        "github_candidates": github_report["github_candidates"],
     }
     return store, report
+
+
+def _load_github(program_dir):
+    records = {}
+    if not program_dir or not os.path.isdir(program_dir):
+        return records
+    for name in sorted(os.listdir(program_dir)):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(program_dir, name), encoding="utf-8") as fh:
+            records[name[:-5]] = json.load(fh)
+    return records
+
+
+def _conflict(store, program_id, offering_id, field, excel_value, github_value):
+    store.setdefault("conflicts", []).append({
+        "program_id": program_id,
+        "offering_id": offering_id or "",
+        "field": field,
+        "excel": excel_value if isinstance(excel_value, str) else json.dumps(excel_value, ensure_ascii=False, sort_keys=True)[:180],
+        "github": github_value if isinstance(github_value, str) else json.dumps(github_value, ensure_ascii=False, sort_keys=True)[:180],
+    })
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _keep(store, program_id, offering_id, field, excel_value, github_value):
+    """Keep one value and flag a real disagreement. Empty does not erase the other."""
+    excel_text = _text(excel_value)
+    github_text = _text(github_value)
+    if not excel_text:
+        return github_value
+    if not github_text or excel_text == github_text:
+        return excel_value
+    _conflict(store, program_id, offering_id, field, excel_text, github_text)
+    return excel_value
+
+
+def _from_github_offering(off, pid):
+    oid = off.get("oid") or ""
+    offering = {
+        "oid": oid,
+        "offering_id": oid,
+        "program_id": pid,
+        "cycle_label": off.get("cycle_label") or "",
+        "cycle_kind": off.get("cycle_kind") or "unknown",
+        "ann": off.get("ann") or "unknown",
+        "summary": off.get("summary") or "",
+        "types": list(off.get("types") or []),
+        "subjects": list(off.get("subjects") or []),
+        "season": off.get("season") or "unknown",
+        "mode": off.get("mode") or "unknown",
+        "housing": off.get("housing") or "unknown",
+        "comp": deepcopy(off.get("comp") or {"status": "unknown"}),
+        "fee": deepcopy(off.get("fee") or {"status": "unknown"}),
+        "public": bool(off.get("public")),
+    }
+    for key in ("grades", "sched", "app", "age", "loc"):
+        if off.get(key):
+            offering[key] = deepcopy(off[key])
+    return offering
+
+
+def _eligible(offering):
+    label = offering.get("cycle_label") or ""
+    if re.search(r"2026\s*[-–]\s*2027|Summer 2027|Fall 2026|Spring 2027", label):
+        return True
+    return bool(offering.get("public")) and "2025-2026" not in label and "2025–2026" not in label
+
+
+def _queue(store, program, offering, url, now):
+    if not url.startswith("http"):
+        return False
+    observation = {
+        "observation_id": f"obs-import-{offering['oid']}",
+        "program_id": program["pid"],
+        "offering_id": offering["oid"],
+        "source_id": f"{program['pid']}-import",
+        "observed_at": now,
+        "outcome": "new_assignment",
+        "source_authority": "unknown",
+        "extracted_text": offering.get("summary") or program.get("name") or "",
+        "official_links": [url],
+        "excerpts": [offering.get("summary") or "Stored facts from the program record."],
+    }
+    staged = stage_observation(store, observation, deepcopy(program), deepcopy(offering), now=now)
+    return bool(staged.get("candidate_id"))
+
+
+def _merge_locations(store, pid, oid, excel_locs, github_locs):
+    if not github_locs:
+        return excel_locs
+    if not excel_locs:
+        return deepcopy(github_locs)
+    excel_city = _text((excel_locs[0] or {}).get("city")).casefold()
+    github_city = _text((github_locs[0] or {}).get("city")).casefold()
+    if excel_city and github_city and excel_city != github_city:
+        _conflict(store, pid, oid, "location.city", excel_locs[0].get("city"), github_locs[0].get("city"))
+        cleaned = deepcopy(excel_locs)
+        for loc in cleaned:
+            for key in ("latitude", "longitude", "geocode", "geocode_precision"):
+                loc.pop(key, None)
+        return cleaned
+    merged = deepcopy(excel_locs)
+    github = github_locs[0]
+    current = merged[0]
+    for key in ("latitude", "longitude", "venue", "addr", "zip", "county", "state"):
+        if current.get(key) in (None, "") and github.get(key) not in (None, ""):
+            current[key] = github[key]
+    return merged
+
+
+def _import_github(store, program_dir, publish_ids, now):
+    del now
+    added = 0
+    for pid, rec in _load_github(program_dir).items():
+        unmapped = {}
+        for key in ("lane", "imported_from", "aliases"):
+            if rec.get(key) not in (None, "", []):
+                unmapped[key] = rec.get(key)
+        evidence = rec.get("evidence") or []
+        if evidence:
+            unmapped["evidence"] = evidence
+        if unmapped:
+            store.setdefault("private_unmapped", {})[pid] = unmapped
+        github_program = {
+            "pid": rec.get("pid") or pid,
+            "name": rec.get("name") or pid,
+            "org": rec.get("org") or "",
+            "org_type": rec.get("org_type") or "unknown",
+            "host_state": rec.get("host_state") or "",
+            "program_url": rec.get("program_url") or "",
+            "status": rec.get("status") or "unknown",
+            "recurrence": rec.get("recurrence") or "unknown",
+            "scope": rec.get("scope") or "unknown",
+            "aliases": list(rec.get("aliases") or []),
+            "sources": [],
+        }
+        for src in rec.get("sources") or []:
+            url = src.get("url") or ""
+            if not url.startswith("http"):
+                continue
+            github_program["sources"].append({
+                "sid": src.get("sid") or f"{pid}-src",
+                "url": url,
+                "title": src.get("title") or github_program["name"],
+                "publisher": src.get("publisher") or github_program["org"],
+                "auth": src.get("auth") or "unknown",
+                "roles": list(src.get("roles") or ["program_detail"]),
+                "host": _host(url),
+            })
+        offerings = [_from_github_offering(off, pid) for off in rec.get("offerings") or [] if off.get("oid")]
+        if pid not in store["programs"]:
+            store["programs"][pid] = github_program
+            for offering in offerings:
+                store["offerings"][offering["oid"]] = offering
+                added += 1
+            continue
+        current = store["programs"][pid]
+        for field in ("name", "org", "org_type", "program_url", "status", "recurrence", "scope"):
+            current[field] = _keep(store, pid, "", field, current.get(field), github_program.get(field))
+        if not current.get("host_state"):
+            current["host_state"] = github_program.get("host_state") or ""
+        known_urls = {src.get("url") for src in current.get("sources") or []}
+        for src in github_program["sources"]:
+            if src["url"] not in known_urls:
+                current.setdefault("sources", []).append(src)
+                known_urls.add(src["url"])
+        for offering in offerings:
+            oid = offering["oid"]
+            if oid not in store["offerings"]:
+                store["offerings"][oid] = offering
+                added += 1
+                continue
+            existing = store["offerings"][oid]
+            excel_decision_unpublished = oid not in publish_ids
+            if offering.get("public") and excel_decision_unpublished and existing.get("cycle_label"):
+                _conflict(store, pid, oid, "public_decision", "not published from Excel", "github public true")
+            for field in ("summary", "cycle_label", "mode", "season"):
+                existing[field] = _keep(store, pid, oid, field, existing.get(field), offering.get(field))
+            existing["loc"] = _merge_locations(store, pid, oid, existing.get("loc") or [], offering.get("loc") or [])
+            for field in ("grades", "comp", "fee", "sched", "app", "age"):
+                if not existing.get(field) and offering.get(field):
+                    existing[field] = deepcopy(offering[field])
+    return {"github_offerings": added, "github_candidates": 0}
 
 
 def inventory_from_store(store):

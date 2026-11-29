@@ -99,8 +99,35 @@ class Runner:
         book.write_bytes(fixture_book())
         ids = self.tmp / "programs"
         ids.mkdir()
-        (ids / "demo-river.json").write_text("{}\n", encoding="utf-8")
-        (ids / "github-only.json").write_text("{}\n", encoding="utf-8")
+        (ids / "demo-river.json").write_text(json.dumps({
+            "pid": "demo-river",
+            "name": "A different River name",
+            "org": "River Lab Alliance",
+            "program_url": "https://example.test/river",
+            "host_state": "MD",
+            "sources": [{"sid": "gh-river", "url": "https://example.test/river-extra", "auth": "first_party"}],
+            "offerings": [{
+                "oid": "off-river-2627",
+                "cycle_label": "2026-2027 school year",
+                "summary": "Paid summer internship.",
+                "public": True,
+                "loc": [{"city": "Bladensburg", "state": "MD", "latitude": 38.94, "longitude": -76.93, "kind": "activity_site"}],
+            }],
+            "evidence": [{"oid": "off-river-2627", "quote": "Paid summer internship."}],
+        }), encoding="utf-8")
+        (ids / "github-only.json").write_text(json.dumps({
+            "pid": "github-only",
+            "name": "GitHub Only Program",
+            "program_url": "https://example.test/github-only",
+            "sources": [{"sid": "gh-only", "url": "https://example.test/github-only", "auth": "first_party"}],
+            "offerings": [{
+                "oid": "off-github-current",
+                "cycle_label": "Summer 2027",
+                "summary": "Imported from the GitHub record.",
+                "public": True,
+                "mode": "virtual",
+            }],
+        }), encoding="utf-8")
         store, report = migrate_master(str(book), program_dir=str(ids))
         self.r3_01(store, report)
         self.r3_02(store)
@@ -109,6 +136,9 @@ class Runner:
         self.r3_05()
         self.r3_06_08_09(store)
         self.r3_07()
+        self.r3_corrections()
+        self.r3_remote_monitor()
+        self.r3_remote_publish()
         self.r3_10(report)
         passed = sum(1 for item in self.results if item["ok"])
         failed = len(self.results) - passed
@@ -116,18 +146,22 @@ class Runner:
         return failed == 0
 
     def r3_01(self, store, report):
+        river_loc = store["offerings"]["off-river-2627"]["loc"][0]
         ok = (
             "demo-river" in store["programs"]
+            and "demo-harbor" in store["programs"]
+            and store["programs"]["github-only"]["name"] == "GitHub Only Program"
+            and store["offerings"]["off-github-current"]["summary"] == "Imported from the GitHub record."
             and "off-harbor-2526" in store["offerings"]
-            and "off-river-2627" in store["offerings"]
             and store["offerings"]["off-harbor-2526"]["cycle_label"] == "2025-2026 school year"
             and report["duplicate_programs_skipped"] == 1
             and report["approved_by_migration"] == 0
-            and report["memberships_assigned"] == 0
-            and report["pending_candidates"] == 1
-            and report["matched_program_ids"] == 1
-            and report["github_only_programs"] == 1
+            and report["union_program_ids"] == 3
+            and report["conflicts"] >= 1
+            and river_loc.get("latitude") == 38.94
+            and "demo-river" in store["private_unmapped"]
             and any(src.get("url") == "https://example.test/harbor" for src in store["programs"]["demo-harbor"]["sources"])
+            and any(src.get("url") == "https://example.test/river-extra" for src in store["programs"]["demo-river"]["sources"])
         )
         self.check("R3-01", "Migration keeps identities, history, and sources, and approves nothing", ok, json.dumps(report))
 
@@ -172,7 +206,7 @@ class Runner:
         try:
             page_html = urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
             book = urlopen(f"http://127.0.0.1:{port}/download").read()
-            cid = read_xlsx(book)["Review"][0]["candidate_id"]
+            cid = next(row["candidate_id"] for row in read_xlsx(book)["Review"] if row["offering_id"] == "off-river-2627")
             approved = set_decisions(book, {cid: {"Decision": "Approve", "Review notes": "Ryan approved the stored facts"}})
             boundary = "----r3boundary"
             body = (
@@ -246,7 +280,7 @@ class Runner:
         public = self.tmp / "public"
         init_public(public)
         loaded = load_store(str(ws))
-        cid = next(c["candidate_id"] for c in loaded["candidates"].values() if c.get("status") == "pending")
+        cid = next(c["candidate_id"] for c in loaded["candidates"].values() if c.get("offering_id") == "off-river-2627" and c.get("status") == "pending")
         book = export_workbook(loaded)[0]
         from review.workbook import import_workbook
         loaded, _notes, results = import_workbook(loaded, set_decisions(book, {cid: {"Decision": "Approve", "Review notes": "ok"}}), now="2026-06-04T00:00:00Z")
@@ -279,11 +313,11 @@ class Runner:
         )
         self.check(
             "R3-09",
-            "The refresh date is the successful release date",
-            catalog.get("refreshed_on") == "2026-06-20"
-            and refreshed_after_fail == "2026-06-20"
+            "A local catalog write does not by itself record a successful refresh",
+            catalog.get("deployment_status") == "catalog_generated"
+            and not refreshed_after_fail
             and "Directory refreshed:" in (ROOT / "site" / "index.html").read_text(encoding="utf-8"),
-            refreshed_after_fail,
+            str(refreshed_after_fail),
         )
         self.preview_catalog = public / "site" / "data" / "catalog.json"
 
@@ -306,6 +340,144 @@ class Runner:
             and "subjects" in offering
         )
         self.check("R3-07", "The generated catalog works with the existing six filters", ok, offering.get("offering_id"))
+
+    def r3_corrections(self):
+        book = self.tmp / "master.xlsx"
+        store, _report = migrate_master(str(book), program_dir=str(self.tmp / "programs"))
+        ws, _remote = self._workspace("r3fix", store)
+        loaded = load_store(str(ws))
+        data = export_workbook(loaded)[0]
+        sheets = read_xlsx(data)
+        row = next(item for item in sheets["Corrections"] if item["candidate_id"] and "off-river" in json.dumps(loaded["candidates"].get(item["candidate_id"], {})))
+        cid = row["candidate_id"]
+        row["location"] = "Alexandria"
+        row["state"] = "VA"
+        row["deadline"] = "2026-05-01"
+        from review.xlsxutil import write_xlsx as write_book
+        from review.workbook import HEADERS, rewrite_review_rows
+        review = sheets["Review"]
+        for rec in review:
+            if rec["candidate_id"] == cid:
+                rec["Decision"] = "Approve"
+        corrected = write_book([
+            ("Review", [list(review[0].keys())] + [list(item.values()) for item in review]),
+            ("Corrections", [list(sheets["Corrections"][0].keys())] + [list(item.values()) for item in sheets["Corrections"]]),
+        ])
+        from review.workbook import import_workbook
+        loaded, _notes, results = import_workbook(loaded, corrected, now="2026-06-05T00:00:00Z")
+        created = next(item for item in results if item.get("status") == "candidate_created")
+        blocked = next(item for item in results if item.get("candidate_id") == cid and item.get("status") == "not_approved")
+        new = loaded["candidates"][created["new_candidate_id"]]
+        proposed = next(rev["record"]["offering"] for rev in loaded["revisions"] if rev["revision_id"] == new["proposed_revision_id"])
+        loc = proposed["loc"][0]
+        stale = dict(row)
+        stale["candidate_fingerprint"] = "0" * 64
+        stale["deadline"] = "2026-06-01"
+        stale_book = write_book([
+            ("Review", [HEADERS]),
+            ("Corrections", [list(stale.keys()), list(stale.values())]),
+        ])
+        _again, _notes, stale_results = import_workbook(loaded, stale_book, now="2026-06-05T01:00:00Z")
+        self.check(
+            "R3-11",
+            "A factual correction creates a new candidate and does not approve it",
+            blocked and loc.get("city") == "Alexandria" and loc.get("state") == "VA" and "latitude" not in loc and "20710" not in json.dumps(loc)
+            and cid not in {item for item in []} and loaded["approved"] == {} and new["status"] == "pending",
+            blocked.get("reason"),
+        )
+        self.check(
+            "R3-12",
+            "A stale correction row does not create a candidate",
+            stale_results[0]["status"] == "stale" and "No revised candidate" in stale_results[0]["reason"],
+            stale_results[0]["reason"],
+        )
+
+    def r3_remote_monitor(self):
+        book = self.tmp / "master.xlsx"
+        store, _report = migrate_master(str(book), program_dir=str(self.tmp / "programs"))
+        remote = self.tmp / "backend.git"
+        subprocess.run(["git", "init", "--bare", "-b", "review-r3", str(remote)], check=True, capture_output=True)
+        ws, _ = self._workspace("r3mon", store)
+        git(ws, "remote", "add", "origin", str(remote))
+        git(ws, "push", "-u", "origin", "review-r3")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", str(remote), str(other)], check=True, capture_output=True)
+        git(other, "config", "user.email", "round3@localhost")
+        git(other, "config", "user.name", "Round3")
+        snaps = SnapshotStore(str(ws / "data" / "review" / "monitor"))
+        pages = {"https://example.test/river": {"status": 200, "body": "<html><body><main><p>Due April 1, 2026.</p></main></body></html>", "content_type": "text/html"}}
+        first = run_nightly(str(ws), FixtureFetcher(pages), snaps, now="2026-06-08T00:00:00Z", state_root=str(ws / "data" / "review" / "monitor"), push=True)
+        git(other, "pull", "--ff-only")
+        seen = load_store(str(other))
+        later = {"https://example.test/river": {"status": 200, "body": "<html><body><main><p>Due May 1, 2026.</p></main></body></html>", "content_type": "text/html"}}
+        run_nightly(str(ws), FixtureFetcher(later), snaps, now="2026-06-10T00:00:00Z", state_root=str(ws / "data" / "review" / "monitor"), push=True)
+        remote_sha = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "review-r3"], check=True, capture_output=True, text=True).stdout.strip()
+        git(other, "branch", "--unset-upstream")
+        snaps_b = SnapshotStore(str(other / "data" / "review" / "monitor"))
+        second = run_nightly(str(other), FixtureFetcher(later), snaps_b, now="2026-06-11T00:00:00Z", state_root=str(other / "data" / "review" / "monitor"), push=True)
+        self.check(
+            "R3-13",
+            "Two checkouts share persisted monitoring state",
+            first.get("ok") and first.get("push", {}).get("ok") and any(item.get("source_id") == "src-river" for item in seen.get("source_reviews") or []),
+            str(first.get("reason") or first.get("step")),
+        )
+        self.check(
+            "R3-14",
+            "A rejected push does not force-overwrite the remote",
+            (not second.get("ok")) and second.get("step") == "push" and second.get("force_push") is False and second.get("recoverable")
+            and subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "review-r3"], check=True, capture_output=True, text=True).stdout.strip() == remote_sha,
+            str(second.get("reason")),
+        )
+
+    def r3_remote_publish(self):
+        from review.release import publish_remote
+        book = self.tmp / "master.xlsx"
+        store, _report = migrate_master(str(book), program_dir=str(self.tmp / "programs"))
+        ws, _ = self._workspace("r3pub", store)
+        loaded = load_store(str(ws))
+        cid = next(c["candidate_id"] for c in loaded["candidates"].values() if c.get("offering_id") == "off-river-2627")
+        from review.workbook import import_workbook
+        loaded, _notes, _results = import_workbook(loaded, set_decisions(export_workbook(loaded)[0], {cid: {"Decision": "Approve", "Review notes": "ok"}}), now="2026-06-10T00:00:00Z")
+        from review.persist import save_store_transaction
+        save_store_transaction(str(ws), loaded, "approve")
+        public = self.tmp / "public-remote-work"
+        init_public(public)
+        bare = self.tmp / "pages.git"
+        subprocess.run(["git", "init", "--bare", "-b", "site", str(bare)], check=True, capture_output=True)
+        git(public, "remote", "add", "origin", str(bare))
+        git(public, "push", "-u", "origin", "site")
+        deployed = self.tmp / "deployed"
+        deployed.mkdir()
+        (deployed / "catalog.json").write_text('{"program_count":0,"offering_count":0,"programs":[],"refreshed_on":"2026-01-01"}\n', encoding="utf-8")
+        before = (deployed / "catalog.json").read_bytes()
+        failed = publish_remote(
+            str(ws), str(public), remote_url=str(bare), backend_remote=False, deployer=lambda _path: False,
+            deployed_site=str(deployed), today="2026-06-20", repo_root=str(ROOT),
+        )
+        failed_store = load_store(str(ws))
+        after_fail = (deployed / "catalog.json").read_bytes()
+        succeeded = publish_remote(
+            str(ws), str(public), remote_url=str(bare), backend_remote=False, deployer=lambda _path: True,
+            deployed_site=str(deployed), today="2026-06-20", repo_root=str(ROOT),
+        )
+        remote_has_catalog = subprocess.run(["git", "--git-dir", str(bare), "cat-file", "-e", "site:site/data/catalog.json"], capture_output=True).returncode == 0
+        self.check(
+            "R3-15",
+            "Deployment failure and success are different, and the catalog reaches the remote",
+            failed.get("status") == "deployment_failed" and failed.get("published") is False and failed.get("simulated_pages") is False
+            and succeeded.get("status") == "deployment_successful" and remote_has_catalog
+            and b"off-river-2627" in (deployed / "catalog.json").read_bytes(),
+            f"{failed.get('status')} {succeeded.get('status')} {failed.get('reason')}",
+        )
+        self.check(
+            "R3-16",
+            "A failed deployment keeps approvals and the refresh date, and retry does not need a new decision",
+            "off-river-2627" in failed_store["approved"]
+            and after_fail == before
+            and not failed_store["publication"].get("refreshed_on")
+            and load_store(str(ws))["publication"].get("refreshed_on") == "2026-06-20",
+            str(failed_store["publication"].get("refreshed_on")),
+        )
 
     def r3_10(self, report):
         problems = []

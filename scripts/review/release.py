@@ -37,6 +37,7 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
     catalog, skipped = build_catalog_document(
         store, today, generated_at, release_id=release_id, refreshed_on=today.isoformat(),
     )
+    catalog["deployment_status"] = "catalog_generated"
     errors = validate_catalog(catalog)
     if errors:
         return _fail(workspace, "catalog failed validation: " + "; ".join(errors), skipped)
@@ -75,7 +76,7 @@ def release_to_checkout(workspace, public_root, today=None, repo_root=None, expe
     store["publication"]["last_published_release_id"] = release_id
     store["publication"]["last_published_at"] = generated_at
     store["publication"]["last_catalog_sha256"] = catalog_sha256(catalog)
-    store["publication"]["refreshed_on"] = today.isoformat()
+    store["publication"]["status"] = "catalog_generated"
     store["publication"]["last_publication_error"] = None
     store["publication"]["last_decision_commit"] = head_sha(workspace)
     try:
@@ -123,6 +124,105 @@ def _fail(workspace, reason, skipped=None):
         "skipped": skipped or [],
         "approvals_preserved": True,
         "refreshed_on": (store.get("publication") or {}).get("refreshed_on"),
+    }
+
+
+def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=True, deployer=None, deployed_site=None, today=None, repo_root=None):
+    """Transfer a catalog, then record a refresh date only after deployment is confirmed.
+
+    deployer=None means no GitHub Pages target is configured. That is
+    deployment_pending, not success. A test deployer is not a live Pages deploy.
+    """
+    from .persist import push_ff_only
+    status = "approval_saved_locally"
+    _set_status(workspace, status, error=None)
+    if backend_remote:
+        try:
+            push_ff_only(workspace)
+            status = "approval_synchronized"
+            _set_status(workspace, status, error=None)
+        except PersistError as exc:
+            _set_status(workspace, status, error=str(exc))
+            return _status_result(False, status, f"backend push was rejected; local approvals were kept: {exc}", recoverable=True)
+    prepared = release_to_checkout(workspace, public_root, today=today, repo_root=repo_root)
+    if not prepared.get("ok"):
+        _set_status(workspace, "deployment_failed", error=prepared.get("reason"))
+        return _status_result(False, "deployment_failed", prepared.get("reason"), recoverable=True)
+    status = "catalog_generated"
+    _set_status(workspace, status, error=None)
+    if remote_url:
+        _ensure_remote(public_root, remote_url)
+        try:
+            push_ff_only(public_root, remote="origin", branch="site")
+        except PersistError as exc:
+            _set_status(workspace, status, error=str(exc))
+            return _status_result(False, status, f"catalog was generated but the remote rejected the push: {exc}", recoverable=True)
+        status = "catalog_transferred"
+        _set_status(workspace, status, error=None)
+    if deployer is None:
+        _set_status(workspace, "deployment_pending", error="GitHub Pages deployment is not confirmed")
+        return _status_result(False, "deployment_pending", "catalog was transferred; deployment is not confirmed, so the refresh date was not changed")
+    try:
+        confirmed = deployer(prepared.get("output"))
+    except Exception as exc:
+        confirmed = False
+        failure = str(exc)
+    else:
+        failure = None if confirmed else "deployment was not confirmed"
+    if not confirmed:
+        _set_status(workspace, "deployment_failed", error=failure)
+        return _status_result(False, "deployment_failed", failure or "deployment failed", recoverable=True)
+    if deployed_site:
+        os.makedirs(deployed_site, exist_ok=True)
+        target = os.path.join(deployed_site, "catalog.json")
+        with open(prepared["output"], "rb") as src, open(target, "wb") as dst:
+            dst.write(src.read())
+    store = load_store(workspace)
+    refreshed = (store.get("publication") or {}).get("last_published_at", "")[:10]
+    catalog = json.loads(open(prepared["output"], encoding="utf-8").read())
+    refreshed = catalog.get("refreshed_on") or refreshed
+    store.setdefault("publication", {})
+    store["publication"]["status"] = "deployment_successful"
+    store["publication"]["refreshed_on"] = refreshed
+    store["publication"]["last_publication_error"] = None
+    from .persist import save_store_transaction
+    save_store_transaction(workspace, store, "review: deployment confirmed")
+    return _status_result(True, "deployment_successful", "deployment confirmed", refreshed_on=refreshed, output=prepared.get("output"))
+
+
+def _ensure_remote(public_root, remote_url):
+    from .persist import run_git
+    current = run_git(public_root, "remote", "get-url", "origin", check=False)
+    if current.returncode != 0:
+        run_git(public_root, "remote", "add", "origin", remote_url)
+    else:
+        run_git(public_root, "remote", "set-url", "origin", remote_url)
+
+
+def _set_status(workspace, status, error):
+    store = load_store(workspace)
+    store.setdefault("publication", {})
+    previous = store["publication"].get("refreshed_on")
+    store["publication"]["status"] = status
+    store["publication"]["last_publication_error"] = error
+    store["publication"]["refreshed_on"] = previous
+    try:
+        from .persist import save_store_transaction
+        save_store_transaction(workspace, store, f"review: publication status {status}")
+    except PersistError:
+        pass
+
+
+def _status_result(ok, status, reason, recoverable=False, refreshed_on=None, output=None):
+    return {
+        "ok": ok,
+        "published": status == "deployment_successful",
+        "simulated_pages": False,
+        "status": status,
+        "reason": reason,
+        "recoverable": recoverable,
+        "refreshed_on": refreshed_on,
+        "output": output,
     }
 
 

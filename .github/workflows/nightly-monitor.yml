@@ -1,20 +1,31 @@
-# Prepared unattended path. Not activated.
-# No schedule, no push trigger, no Pages deploy, no secrets.
-# A manual run only records that live monitoring is still off.
-name: Nightly monitor (not activated)
+# Private-backend monitor. Not a public production schedule.
+# This job does not run in fb2h/dmv-opportunities.
+# A private copy runs only when the repository variable PRIVATE_MONITOR is enabled.
+# It checks known HTML pages, commits the review store, and pushes without --force.
+name: Private nightly monitor
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  not-activated:
+  nightly:
+    if: ${{ github.repository != 'fb2h/dmv-opportunities' && vars.PRIVATE_MONITOR == 'enabled' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Live nightly monitoring is not activated
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Monitor known HTML sources and push the private backend
+        env:
+          PRIVATE_MONITOR: enabled
         run: |
-          echo "Live nightly monitoring is not activated."
-          echo "This workflow has no schedule and does not publish a catalog."
-          echo "When the owner activates it, run scripts/nightly_monitor.py against the private review workspace."
+          python3 scripts/nightly_monitor.py \
+            --workspace "$GITHUB_WORKSPACE" \
+            --state-root "$GITHUB_WORKSPACE/data/review/monitor" \
+            --live \
+            --push \
+            --private-repo "${{ github.repository }}"
