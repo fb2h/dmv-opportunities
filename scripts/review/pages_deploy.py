@@ -156,12 +156,7 @@ def validate_live(client, repo, branch, environment, remote_url):
 
 def classify_run(run, expected):
     """Use documented workflow-run fields. Do not read inputs."""
-    if not run or run.get("id") != expected.get("workflow_run_id"):
-        return "failed"
-    path = str(run.get("path") or "")
-    if not path.endswith(WORKFLOW_FILE) or run.get("name") != WORKFLOW_NAME:
-        return "failed"
-    if run.get("head_sha") != expected.get("head_sha") or run.get("head_branch") != expected.get("head_branch"):
+    if not _matches_run(run, expected):
         return "failed"
     status = run.get("status")
     conclusion = run.get("conclusion")
@@ -174,58 +169,70 @@ def classify_run(run, expected):
     return "pending"
 
 
-def track_release(client, publication, repo, branch, release_id, catalog_sha, head_sha):
-    """Dispatch once, then poll that workflow_run_id. Pending is not failure."""
+def _matches_run(run, expected):
+    return bool(run and run.get("id") == expected.get("workflow_run_id")
+                and str(run.get("path") or "").endswith(WORKFLOW_FILE)
+                and run.get("name") == WORKFLOW_NAME
+                and run.get("head_sha") == expected.get("head_sha")
+                and run.get("head_branch") == expected.get("head_branch"))
+
+
+def _poll_release(client, repo, record, dispatched):
+    """Only a matching completed run is terminal; lookup errors remain pending."""
+    run_id = record["workflow_run_id"]
+    result = {"kind": "pending", "dispatched": dispatched, "workflow_run_id": run_id,
+              "pending": record, "simulated": client.simulated}
+    for _ in range(2):
+        try:
+            status, run = client.request("GET", f"/repos/{repo}/actions/runs/{run_id}")
+        except (OSError, TimeoutError):
+            result["reason"] = "workflow run lookup unavailable; deployment is unconfirmed"
+            return result
+        if status != 200 or not _matches_run(run, record):
+            result["reason"] = f"workflow run lookup could not be verified ({status})"
+            return result
+        if run.get("status") == "completed":
+            record["conclusion"] = run.get("conclusion") or "failure"
+            kind = "success" if record["conclusion"] == "success" else "failed"
+            if kind == "failed" and record["conclusion"] not in FAILED_CONCLUSIONS:
+                record["conclusion"] = "failure"
+            result.update(kind=kind, run=run)
+            return result
+    return result
+
+
+def track_release(client, publication, repo, branch, release_id, catalog_sha, head_sha, reserve=None):
+    """Dispatch only when no active or unconfirmed run exists."""
     publication = publication or {}
     pending = publication.get("pending_run") or {}
-    same = (
-        pending.get("catalog_sha") == catalog_sha
-        and pending.get("release_id") == release_id
-        and pending.get("workflow_run_id")
-    )
+    if pending and pending.get("conclusion") not in FAILED_CONCLUSIONS:
+        if (pending.get("catalog_sha") != catalog_sha or pending.get("release_id") != release_id
+                or pending.get("head_sha") != head_sha or pending.get("head_branch") != branch
+                or pending.get("repo", repo) != repo):
+            return {"kind": "pending", "dispatched": False, "pending": pending,
+                    "reason": "previous deployment must be reconciled before another release", "simulated": client.simulated}
+        if not pending.get("workflow_run_id"):
+            return {"kind": "untracked", "dispatched": False, "pending": pending,
+                    "reason": "previous dispatch is unconfirmed; administrator must reconcile it", "simulated": client.simulated}
+        return _poll_release(client, repo, dict(pending), False)
     if publication.get("confirmed_catalog_sha") == catalog_sha and publication.get("confirmed_release_id") == release_id:
         return {"kind": "success", "dispatched": False, "already": True, "workflow_run_id": publication.get("confirmed_run_id"), "simulated": client.simulated}
-    if same and pending.get("conclusion") not in FAILED_CONCLUSIONS:
-        record = dict(pending)
-        run = {}
-        status = 0
-        for _ in range(2):
-            status, run = client.request("GET", f"/repos/{repo}/actions/runs/{pending['workflow_run_id']}")
-            if status != 200:
-                break
-            record["conclusion"] = run.get("conclusion")
-            if classify_run(run, record) != "pending":
-                break
-        if status != 200:
-            return {"kind": "failed", "dispatched": False, "reason": f"workflow run lookup returned {status}", "workflow_run_id": pending["workflow_run_id"], "simulated": client.simulated}
-        kind = classify_run(run, record)
-        return {"kind": kind, "dispatched": False, "workflow_run_id": pending["workflow_run_id"], "pending": record, "simulated": client.simulated, "run": run}
-    status, body = client.request(
-        "POST",
-        f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches",
-        dispatch_body(branch, release_id, catalog_sha),
-    )
-    if status == 204 or not isinstance(body, dict) or not body.get("workflow_run_id"):
-        return {
-            "kind": "untracked",
-            "dispatched": True,
-            "reason": "dispatch response did not include workflow_run_id; the run was not tracked",
-            "simulated": client.simulated,
-        }
-    run_id = body["workflow_run_id"]
-    record = {
-        "workflow_run_id": run_id,
-        "head_sha": head_sha,
-        "head_branch": branch,
-        "release_id": release_id,
-        "catalog_sha": catalog_sha,
-    }
-    status, run = client.request("GET", f"/repos/{repo}/actions/runs/{run_id}")
-    if status != 200:
-        return {"kind": "pending", "dispatched": True, "workflow_run_id": run_id, "pending": record, "simulated": client.simulated, "reason": f"run lookup returned {status}"}
-    record["conclusion"] = run.get("conclusion")
-    if classify_run(run, record) == "pending":
-        status, run = client.request("GET", f"/repos/{repo}/actions/runs/{run_id}")
-        if status == 200:
-            record["conclusion"] = run.get("conclusion")
-    return {"kind": classify_run(run, record), "dispatched": True, "workflow_run_id": run_id, "pending": record, "simulated": client.simulated, "run": run}
+    record = {"workflow_run_id": None, "head_sha": head_sha, "head_branch": branch,
+              "release_id": release_id, "catalog_sha": catalog_sha, "repo": repo}
+    # Persist before the network call: a crash or ambiguous response must not permit a second dispatch.
+    if reserve is not None:
+        reserve(record)
+    try:
+        status, body = client.request("POST", f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches",
+                                      dispatch_body(branch, release_id, catalog_sha))
+    except (OSError, TimeoutError):
+        status, body = 0, {}
+    if status != 200 or not isinstance(body, dict) or not body.get("workflow_run_id"):
+        return {"kind": "untracked", "dispatched": True, "pending": record,
+                "reason": "dispatch response did not confirm a workflow_run_id; administrator must reconcile it",
+                "simulated": client.simulated}
+    record["workflow_run_id"] = body["workflow_run_id"]
+    # Save the returned id before querying so it can be recovered after interruption.
+    if reserve is not None:
+        reserve(record)
+    return _poll_release(client, repo, record, True)

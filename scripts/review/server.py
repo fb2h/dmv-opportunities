@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from threading import RLock
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
@@ -23,6 +24,8 @@ from .workbook import export_workbook, import_workbook, summarize_results
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 FORBIDDEN_ENV = ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "CURSOR_API_KEY")
+# One local operator at a time; the Git-backed dispatch reservation also survives restarts.
+WRITE_LOCK = RLock()
 
 
 class ReviewHandler(BaseHTTPRequestHandler):
@@ -139,7 +142,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "reason": "missing workbook file"})
                 return
             try:
-                payload = self._import_bytes(data)
+                with WRITE_LOCK:
+                    payload = self._import_bytes(data)
                 self._json(200, payload)
             except PersistError as exc:
                 self._json(409 if exc.concurrent else 400, {"ok": False, "reason": str(exc), "concurrent": exc.concurrent})
@@ -149,7 +153,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if self.path == "/publish":
             today = fields.get("today") or None
             try:
-                result = self._publish(today)
+                with WRITE_LOCK:
+                    result = self._publish(today)
                 self._json(200 if result.get("published") else 400, result)
             except PersistError as exc:
                 self._json(409 if exc.concurrent else 400, {"ok": False, "published": False, "reason": str(exc)})
@@ -249,17 +254,21 @@ class ReviewHandler(BaseHTTPRequestHandler):
             release = _json.load(open(_os.path.join(_os.path.dirname(path), "release.json"), encoding="utf-8"))
             head = head_sha(self.server.public_root)
             store = load_store(self._workspace())
+            def reserve(record):
+                current = load_store(self._workspace())
+                current.setdefault("publication", {})["pending_run"] = dict(record)
+                current["publication"]["status"] = "deployment_pending"
+                save_store_transaction(self._workspace(), current, "review: reserve or track Pages deployment")
+                push_ff_only(self._workspace())
+
             outcome = track_release(
                 client, store.get("publication") or {}, config["pages_repo"], branch,
-                release["release_id"], release["catalog_sha"], head,
+                release["release_id"], release["catalog_sha"], head, reserve=reserve,
             )
             kind = outcome.get("kind")
-            pending = kind == "pending"
+            pending = kind in ("pending", "untracked")
             ok = kind == "success"
             reason = outcome.get("reason")
-            if kind == "untracked":
-                ok = False
-                pending = False
             return {
                 "ok": ok,
                 "pending": pending,

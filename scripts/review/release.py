@@ -146,7 +146,11 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
     deployer=None means no GitHub Pages target is configured. That is
     deployment_pending, not success. A test deployer is not a live Pages deploy.
     """
-    from .persist import push_ff_only
+    from .persist import push_ff_only, sync_from_authoritative
+    if backend_remote:
+        sync = sync_from_authoritative(workspace)
+        if not sync.get("ok"):
+            return _status_result(False, "approval_saved_locally", sync.get("reason"), recoverable=True)
     status = "approval_saved_locally"
     _set_status(workspace, status, error=None)
     if backend_remote:
@@ -157,7 +161,14 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
         except PersistError as exc:
             _set_status(workspace, status, error=str(exc))
             return _status_result(False, status, f"backend push was rejected; local approvals were kept: {exc}", recoverable=True)
+    pending = (load_store(workspace).get("publication") or {}).get("pending_run") or {}
+    from .pages_deploy import FAILED_CONCLUSIONS
+    active = bool(pending) and pending.get("conclusion") not in FAILED_CONCLUSIONS
     prepared = _reusable_release(workspace, public_root)
+    if active and prepared is None:
+        return _status_result(False, "deployment_pending",
+                              "Previous deployment is unconfirmed; reconcile its run and artifact before publishing again.",
+                              recoverable=True, release_id=pending.get("release_id"))
     if prepared is None:
         prepared = release_to_checkout(workspace, public_root, today=today, repo_root=repo_root)
         if not prepared.get("ok"):
@@ -180,6 +191,12 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
     try:
         confirmed = deployer(prepared.get("output"))
     except Exception as exc:
+        active_record = (load_store(workspace).get("publication") or {}).get("pending_run") or {}
+        if active_record and active_record.get("conclusion") not in FAILED_CONCLUSIONS:
+            result = _status_result(False, "deployment_pending",
+                                    "Deployment status is unconfirmed; reconcile before retrying: " + str(exc),
+                                    recoverable=True, release_id=active_record.get("release_id"))
+            return _sync_publication_state(workspace, result, backend_remote)
         confirmed = False
         outcome = None
         failure = str(exc)
@@ -188,11 +205,12 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
         failure = None
     if isinstance(confirmed, dict) and confirmed.get("pending") is True:
         _remember_pending(workspace, confirmed, prepared.get("release_id"))
-        return _status_result(
+        result = _status_result(
             False, "deployment_pending",
             confirmed.get("reason") or "deployment is still running for this release",
             release_id=prepared.get("release_id"),
         )
+        return _sync_publication_state(workspace, result, backend_remote)
     if isinstance(confirmed, dict):
         if confirmed.get("release_id") not in (None, prepared.get("release_id")) or not confirmed.get("ok"):
             failure = failure or confirmed.get("reason") or "deployment was not confirmed for this release"
@@ -201,7 +219,8 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
         if outcome and outcome.get("pending_run"):
             _keep_pending(workspace, outcome.get("pending_run"), prepared.get("release_id"))
         _set_status(workspace, "deployment_failed", error=failure or "deployment was not confirmed")
-        return _status_result(False, "deployment_failed", failure or "deployment failed", recoverable=True, release_id=prepared.get("release_id"))
+        result = _status_result(False, "deployment_failed", failure or "deployment failed", recoverable=True, release_id=prepared.get("release_id"))
+        return _sync_publication_state(workspace, result, backend_remote)
     confirmed_id = prepared.get("release_id")
     pending_id = None
     run_id = None
@@ -231,7 +250,23 @@ def publish_remote(workspace, public_root, *, remote_url=None, backend_remote=Tr
     store["publication"]["last_publication_error"] = None
     from .persist import save_store_transaction
     save_store_transaction(workspace, store, "review: deployment confirmed")
-    return _status_result(True, "deployment_successful", "deployment confirmed", refreshed_on=refreshed, output=prepared.get("output"), release_id=prepared.get("release_id"))
+    result = _status_result(True, "deployment_successful", "deployment confirmed", refreshed_on=refreshed, output=prepared.get("output"), release_id=prepared.get("release_id"))
+    return _sync_publication_state(workspace, result, backend_remote)
+
+
+def _sync_publication_state(workspace, result, backend_remote):
+    """A remote sync failure must not change an actual deployment outcome."""
+    from .persist import push_ff_only
+    if backend_remote:
+        try:
+            push_ff_only(workspace)
+            result["backend_pushed"] = True
+        except PersistError as exc:
+            result["backend_pushed"] = False
+            result["backend_sync_error"] = str(exc)
+            result["recoverable"] = True
+            result["reason"] = (result.get("reason") or "") + "; backend status saved locally, synchronization outstanding"
+    return result
 
 
 def _ensure_remote(public_root, remote_url):
@@ -253,13 +288,11 @@ def _decision_sha(store):
 
 
 def _reusable_release(workspace, public_root):
-    """Poll the open run when the same approvals are still waiting. Do not dispatch again."""
+    """Poll the active release even if newer approvals have arrived."""
     from .pages_deploy import FAILED_CONCLUSIONS
     store = load_store(workspace)
     pending = (store.get("publication") or {}).get("pending_run") or {}
-    if not pending.get("workflow_run_id") or pending.get("conclusion") in FAILED_CONCLUSIONS:
-        return None
-    if pending.get("decision_sha") != _decision_sha(store):
+    if not pending or pending.get("conclusion") in FAILED_CONCLUSIONS:
         return None
     catalog = os.path.join(public_root, "site", "data", "catalog.json")
     release_path = os.path.join(public_root, "site", "data", "release.json")
@@ -267,6 +300,11 @@ def _reusable_release(workspace, public_root):
         return None
     release = json.load(open(release_path, encoding="utf-8"))
     if release.get("release_id") != pending.get("release_id") or release.get("catalog_sha") != pending.get("catalog_sha"):
+        return None
+    with open(catalog, "rb") as fh:
+        if hashlib.sha256(fh.read()).hexdigest() != pending.get("catalog_sha"):
+            return None
+    if pending.get("head_sha") and head_sha(public_root) != pending["head_sha"]:
         return None
     return {"ok": True, "release_id": release["release_id"], "output": catalog, "sha256": release["catalog_sha"], "reused": True}
 
@@ -280,11 +318,7 @@ def _keep_pending(workspace, pending, release_id):
     previous = store["publication"].get("refreshed_on")
     store["publication"]["pending_run"] = pending
     store["publication"]["refreshed_on"] = previous
-    try:
-        from .persist import save_store_transaction
-        save_store_transaction(workspace, store, "review: remember deployment run")
-    except PersistError:
-        pass
+    save_store_transaction(workspace, store, "review: remember deployment run")
 
 
 def _remember_pending(workspace, confirmed, release_id):
@@ -295,11 +329,7 @@ def _remember_pending(workspace, confirmed, release_id):
     store["publication"]["status"] = "deployment_pending"
     store["publication"]["refreshed_on"] = previous
     store["publication"]["last_publication_error"] = None
-    try:
-        from .persist import save_store_transaction
-        save_store_transaction(workspace, store, "review: deployment pending")
-    except PersistError:
-        pass
+    save_store_transaction(workspace, store, "review: deployment pending")
 
 
 def _set_status(workspace, status, error):

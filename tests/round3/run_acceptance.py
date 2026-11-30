@@ -129,15 +129,13 @@ class GitHubFixture(BaseHTTPRequestHandler):
             return self._json(200, {"name": "github-pages"})
         marker = "/actions/runs/"
         if marker in path:
+            if state.get("lookup_error"):
+                return self._json(503, {"message": "Temporary error"})
             run_id = int(path.rsplit("/", 1)[-1])
             run = state["runs"].get(run_id)
             if not run:
                 return self._json(404, {"message": "Not Found"})
             body = dict(run)
-            if state.get("head_from"):
-                body["head_sha"] = subprocess.check_output(
-                    ["git", "-C", state["head_from"], "rev-parse", "HEAD"], text=True
-                ).strip()
             return self._json(200, body)
         return self._json(404, {"message": "Not Found"})
 
@@ -162,7 +160,7 @@ class GitHubFixture(BaseHTTPRequestHandler):
             "event": "workflow_dispatch",
             "status": "queued" if phase == "queued" else "completed",
             "conclusion": None if phase == "queued" else phase,
-            "head_sha": "",
+            "head_sha": subprocess.check_output(["git", "-C", state["head_from"], "rev-parse", "HEAD"], text=True).strip(),
             "head_branch": state["branch"],
             "display_title": "Pages deploy",
             "html_url": f"http://127.0.0.1/html/{run_id}",
@@ -848,6 +846,69 @@ class Runner:
             and after_block["publication"].get("deployment_confirmed_at") == confirmed_at
             and "off-river-2627" in after_block["approved"],
             f"check={bad.returncode} blocked={blocked.get('status')} {blocked.get('reason')} untracked={untracked.get('kind')}",
+        )
+        # New approved facts arrive while A is pending. Use the same real endpoint and REST client.
+        state["omit_run_id"] = False
+        state["dispatch_status"] = 200
+        state["phases"] = ["queued", "success"]
+        from copy import deepcopy
+        from review.stage import stage_observation
+        from review.persist import save_store_transaction
+        current = load_store(str(ws))
+        program, off = approved_facts(current, "off-river-2627")
+        changed = deepcopy(off)
+        changed["summary"] = "New facts for release A."
+        obs = {"observation_id": "r3-21-a", "program_id": program["pid"], "offering_id": off["oid"],
+               "source_authority": "first_party", "outcome": "material_update", "official_links": ["https://example.test/river"]}
+        candidate = stage_observation(current, obs, program, changed)["candidate_id"]
+        save_store_transaction(str(ws), current, "stage test A")
+        book = urlopen(f"http://127.0.0.1:{port}/download").read()
+        self._post_xlsx(port, "/upload", set_decisions(book, {candidate: {"Decision": "Approve"}}), csrf)
+        release_a = self._post_form(port, "/publish", csrf)
+        pub_a = load_store(str(ws))["publication"]["pending_run"]
+        bytes_a = catalog_path.read_bytes()
+        count_a = len(state["dispatches"])
+        current = load_store(str(ws))
+        program, off = approved_facts(current, "off-river-2627")
+        changed = deepcopy(off)
+        changed["summary"] = "New facts for release B."
+        obs["observation_id"] = "r3-21-b"
+        candidate = stage_observation(current, obs, program, changed)["candidate_id"]
+        save_store_transaction(str(ws), current, "stage test B")
+        book = urlopen(f"http://127.0.0.1:{port}/download").read()
+        saved_b = self._post_xlsx(port, "/upload", set_decisions(book, {candidate: {"Decision": "Approve"}}), csrf)
+        state["lookup_error"] = True
+        temporary = self._post_form(port, "/publish", csrf)
+        state["lookup_error"] = False
+        waiting = self._post_form(port, "/publish", csrf)
+        preserved = catalog_path.read_bytes() == bytes_a and len(state["dispatches"]) == count_a
+        state["runs"][pub_a["workflow_run_id"]].update(status="completed", conclusion="success")
+        confirmed_a = self._post_form(port, "/publish", csrf)
+        remote_store = json.loads(subprocess.check_output(
+            ["git", "--git-dir", str(remote), "show", BACKEND_BRANCH + ":data/review/store.json"], text=True))
+        synced_a = remote_store["publication"]["confirmed_release_id"] == pub_a["release_id"]
+        release_b = self._post_form(port, "/publish", csrf)
+        self.check(
+            "R3-21", "New approvals cannot displace a pending Pages run; confirmed status is pushed immediately",
+            release_a.get("status") == "deployment_pending" and saved_b.get("backend_pushed")
+            and temporary.get("status") == waiting.get("status") == "deployment_pending" and preserved
+            and confirmed_a.get("release_id") == pub_a["release_id"] and synced_a
+            and release_b.get("status") == "deployment_successful" and release_b.get("release_id") != pub_a["release_id"]
+            and len(state["dispatches"]) == count_a + 1 and b"New facts for release B." in catalog_path.read_bytes(),
+            f"A={release_a} waiting={waiting} confirmed={confirmed_a} B={release_b}",
+        )
+        # An ambiguous dispatch is persisted across repeated button requests.
+        state["dispatch_status"] = 204
+        time.sleep(1.1)
+        unknown = self._post_form(port, "/publish", csrf)
+        count_unknown = len(state["dispatches"])
+        unknown_again = self._post_form(port, "/publish", csrf)
+        self.check(
+            "R3-22", "Untracked dispatch blocks all further dispatches until reconciled",
+            unknown.get("status") == unknown_again.get("status") == "deployment_pending"
+            and len(state["dispatches"]) == count_unknown
+            and not load_store(str(ws))["publication"]["pending_run"].get("workflow_run_id"),
+            f"{unknown} / {unknown_again}",
         )
         github.shutdown()
 
