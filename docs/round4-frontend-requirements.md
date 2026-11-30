@@ -46,7 +46,7 @@ Travel reimbursement alone is not Pay. Pay facts and existing derived values are
 
 ## 5. Data interface and display design
 
-Before visual design, inventory the actual `catalog.json` fields and generator output, reconcile them with the contract, and agree on a field-level mapping to list cards, detail pages, or internal-only use. Do not publish private review history or original workbooks. Preserve the contract's required list information, including primary deadline, application status, and applicable fees/fee uncertainty. Do not change the catalog schema without a separate reviewed decision.
+Before visual design, inventory the actual `catalog.json` fields and generator output, reconcile them with the contract, and agree on a field-level mapping to list cards, detail pages, or internal-only use. Do not publish private review history or original workbooks. Preserve the contract's required list information, including primary deadline, application status, and known fees (required fee or no fee). Unknown fees appear on the detail page only (Contract 2.5.0, P10 and Section 9). Do not change the catalog schema without a separate reviewed decision.
 
 ## 6. Functional status at the start of Round 4
 
@@ -70,6 +70,6 @@ Before visual design, inventory the actual `catalog.json` fields and generator o
 3. Run an owner-approved, isolated real GitHub Pages deployment test using non-sensitive test data; do not alter the live site or activate a schedule.
 4. Compare HTML/CSS visual prototypes for the homepage and details, including mobile.
 5. Implement the chosen design in HTML, CSS, and vanilla JavaScript.
-6. Verify Contract Section 13, especially A07, A11–A12, A26, and A32–A37; also test direct shareable links, returning to the same result context, mobile filters, all results on initial unfiltered load, navigation, and no duplicate program cards.
+6. Verify Contract Section 13, especially A07, A11–A12, A26, and A32–A38; also test direct shareable links, returning to the same result context, mobile filters, all results on initial unfiltered load, navigation, and no duplicate program cards.
 
 The 2.5.0 specification alone does not implement these changes. Keep the production catalog, backend policy version, approval records, and deployment freeze intact. The owner approves the final design before frontend implementation.
