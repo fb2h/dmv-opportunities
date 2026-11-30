@@ -1,6 +1,6 @@
 # Round 4 — Frontend Data Dictionary
 
-**Status:** Draft for owner review. Display-only mapping; proposes no catalog schema change.
+**Status:** Display decisions confirmed for Round 4 design; implementation pending. Display-only mapping; no catalog schema change.
 **Governing specification:** [Data Schema Contract 2.5.0](../CONTRACT.md), Sections 8–9.
 **Requirements:** [Round 4 Frontend Requirements](round4-frontend-requirements.md), Section 5.
 
@@ -50,7 +50,7 @@ Each card shows **one selected offering**: the offering with the highest match s
 | 3 | `opportunity_types[]` | Small tags: Volunteer, Internship, Research, Paid job, Apprenticeship, Shadowing, Trainee / counselor | Always present |
 | 4 | `locations[]` + user ZIP | "Bethesda, MD · about 8 mi". With several locations (`location_relation = alternatives`): "3 locations · nearest about 8 mi". When `delivery_mode = virtual`: "Online". | No city: use `location_label`. No coordinates: "Location not confirmed". |
 | 5 | `season` | Summer / School year / Year-round / Summer and school year (`both`) | Always present |
-| 6 | `pay.filter_value` + `pay.label` | Short label (see §6.1). The full `pay.label` goes on the detail page only. | — |
+| 6 | `pay.filter_value` | Paid / Unpaid / Unknown (see §6.1). The full `pay.label` goes on the detail page only; it may also inform query-time uncertainty reasons (§6.3). | — |
 | 7 | `cost.filter_value` | `program_fee`: "Program fee (see details)". `no_program_fee`: "No fee". | `unknown`: no fee line on the card; the detail page shows "Fee not stated". |
 | 8 | `eligibility.grades` / `eligibility.age` | "Grades 9–12". Without grades: "Ages 14–20" or "Age 16+". Neither: "Grade eligibility not stated". | — |
 | 9 | `application_status` + `primary_deadline` + `application.window` | Status badge followed by deadline text (see §6.2), e.g. "Open · Deadline Mar 19, 2027" or "Open · Rolling" | — |
@@ -61,7 +61,7 @@ Each card shows **one selected offering**: the offering with the highest match s
 
 ## 5. Detail page (`program.html?id=…&offering=…`)
 
-Opens on the offering named by `offering`. If that parameter is missing or invalid, it opens on the first offering. Sections appear in this order. A section with no data is left out entirely; empty headings are never shown.
+Opens on the offering named by `offering`. If that parameter is missing or invalid, it opens on the first offering. Sections appear in this order. A section with no data is left out entirely; empty headings are never shown. Do not add a separate "Information to confirm" section. Explain missing or conditional information within the relevant field or section; keep internal uncertainty notes private.
 
 | Section | Fields | Display notes |
 | --- | --- | --- |
@@ -83,14 +83,13 @@ Opens on the offering named by `offering`. If that parameter is missing or inval
 
 ### 6.1 Pay (card)
 
-| `pay.filter_value` | `pay.label` | Card text |
-| --- | --- | --- |
-| `with_pay` | any | Paid |
-| `no_pay` | any | Unpaid |
-| `unknown` | "Pay: not stated" | Pay not stated |
-| `unknown` | any other text (conditional or variable, e.g. "Receive a stipend, if funded", "Paid or unpaid", stipend "upon successful completion") | Pay not guaranteed |
+| `pay.filter_value` | Card text |
+| --- | --- |
+| `with_pay` | Paid |
+| `no_pay` | Unpaid |
+| `unknown` | Unknown |
 
-The second `unknown` row exists because of Contract §9: "conditional Pay is not necessarily unstated Pay."
+Use exactly these three compensation labels. Unknown includes unstated, conditional, variable, and other unconfirmed compensation. Preserve the full official wording, including amounts and conditions, in the detail page. Potential Matches cards still show the specific query-time reasons in §6.3 (for example, "Pay not stated" or "Pay not guaranteed"), consistent with Contract §9. The short label does not change matching or compensation classification.
 
 ### 6.2 Application status and deadline
 
@@ -129,8 +128,10 @@ The Potential Matches heading carries the explanation from Requirements §4: "Th
 
 `aliases` (all empty; possible use for future keyword search), `organization.type`, `organization.host_state`, `recurrence`, `location_relation` (used only for logic), `pay.filter_value` and `cost.filter_value` (used only for logic and label choice), `locations[].latitude` / `longitude` / `distance_eligible` / `geocode_precision` / `address_kind`, `eligibility.grades.values` and `basis` (matching; basis also feeds the eligibility phrase), `eligibility.logic` (logic), `uncertainties[].field_path` / `reason`, `public_evidence[].field_paths` / `locator`, `published_at`, `directory_school_year`.
 
-## 8. Open questions for the owner
+## 8. Confirmed display decisions
 
-1. **Short Pay label (§6.1).** On the card, show "Paid / Unpaid / Pay not stated / Pay not guaranteed" and keep the official wording for the detail page. Approve?
-2. **Fee amount on the card (§4 row 7).** For a known fee, show "Program fee (see details)" rather than the amount, because `cost.label` is official free text, sometimes a full sentence. Approve? (Leaving unknown fees off the card is already decided.)
-3. **"Information to confirm" on the detail page.** The target generator emits no `uncertainties`. In the production catalog some `uncertainties` labels are internal notes (e.g. "Superseded for display by the campus records…"), which Contract §8 does not allow publicly. Proposal: for Round 4 the detail page shows only the "not stated" text derived from empty fields, and the query-time reasons when it is opened from a Potential Match. Fixing the generator is a separate backend decision.
+1. **Short Pay label (§6.1).** Use exactly Paid / Unpaid / Unknown on cards. Keep official compensation details on the detail page and specific query-time reasons on Potential Matches cards.
+2. **Fee amount on the card (§4 row 7).** Use "Program fee (see details)" for a confirmed required fee and "No fee" for a confirmed absence of fees. Show actual fee amounts and official wording in details only. Omit unknown fees on cards; show "Fee not stated" in details.
+3. **Detail page uncertainty.** Do not create a separate "Information to confirm" section in Round 4. Explain missing or conditional facts inline in their relevant sections. Potential Matches cards retain their query-time reasons. Do not expose internal `uncertainties` notes or change the generator.
+
+These decisions concern presentation only. Matching rules, catalog data, backend code, and version constants are unchanged.
