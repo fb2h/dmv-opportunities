@@ -32,9 +32,9 @@ cd site && python -m http.server 8000                       # open http://localh
 
 `build.py` publishes an offering only when the contract's gate passes: in scope, current cycle announced with evidence, cycle not ended, first-party source present. Its decisions and reasons are in `data/meta/gate_report.json`; the `disagreements_with_collector_flag` list is where a person should look first.
 
-Contract 2.4.2 (Appendix C plus Round 1.1 / 1.2) changes directory membership and approval rules. Round 1 implements that path against **isolated fixtures and a separate test catalog** only. It does not bulk-approve `data/programs/` or rewrite the live Pages catalog. See `scripts/review/README.md`.
+Contract 2.4.2 (Appendix C plus Round 1.1 / 1.2) established the directory membership and approval rules, retained in Contract 2.5.0. Round 1 implements that path against **isolated fixtures and a separate test catalog** only. It does not bulk-approve `data/programs/` or rewrite the live Pages catalog. See `scripts/review/README.md`.
 
-Round 2 checks official sources already tied to known programs, saves a normalized text snapshot, and queues a text diff for a person to review. It does not extract facts, discover new programs, run on a schedule, or publish. Ryan types any update in the Round 1 workbook. See `scripts/monitor/README.md`. The PR check is `.github/workflows/round2-acceptance.yml`.
+Round 2 checks official sources already tied to known programs, saves a normalized text snapshot, and queues a text diff for a person to review. It does not extract facts, discover new programs, run on a schedule, or publish. The owner types any update in the Round 1 workbook. See `scripts/monitor/README.md`. The PR check is `.github/workflows/round2-acceptance.yml`.
 
 Round 3 connects those pieces. The private review workspace is the backend. Excel is only the review file. A separate checkout receives the public catalog. Nightly checking is prepared and not scheduled. See `docs/windows-operator-guide.md`. The PR check is `.github/workflows/round3-acceptance.yml`.
 
@@ -47,3 +47,5 @@ Facts come only from the hosting organization's own page, PDF or notice, quoted 
 ## Reporting a problem
 
 Use *Report a problem* on any listing, or open an issue here. Please include the official link that shows the correct information.
+
+**Round 4 requirements:** [Frontend requirements](docs/round4-frontend-requirements.md) records the owner-approved three-page structure and matching rules in Contract 2.5.0. This is a specification update; the frontend behavior and live deployment have not changed yet.

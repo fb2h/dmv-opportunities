@@ -962,8 +962,11 @@ class Runner:
         problems = []
         if hashlib.sha256(CATALOG.read_bytes()).hexdigest() != CATALOG_SHA:
             problems.append("production catalog changed")
-        if not (ROOT / "CONTRACT.md").read_text(encoding="utf-8").splitlines()[3].startswith("**Contract version: 2.4.2"):
-            problems.append("contract changed")
+        if not (ROOT / "CONTRACT.md").read_text(encoding="utf-8").splitlines()[3].startswith("**Contract version: 2.5.0"):
+            problems.append("unexpected canonical contract version")
+        from review import CONTRACT_VERSION, PUBLICATION_POLICY_VERSION
+        if (CONTRACT_VERSION, PUBLICATION_POLICY_VERSION) != ("2.4.2", "2.4.2"):
+            problems.append("backend review or publication policy version changed")
         for name in ("site.yml", "nightly-monitor.yml", "pages-deploy.yml", "round3-acceptance.yml", "round1-acceptance.yml", "round2-acceptance.yml"):
             text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
             active = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))

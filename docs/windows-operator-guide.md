@@ -1,4 +1,4 @@
-# Ryan's review steps (Windows)
+# Review steps for the owner (Windows)
 
 Ordinary work does not use Git, Python edits, or a chatbot.
 
