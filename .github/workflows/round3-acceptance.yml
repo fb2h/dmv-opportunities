@@ -1,0 +1,20 @@
+# Round 3 production-integration checks. Isolated fixtures only.
+name: Round 3 acceptance
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  round3-acceptance:
+    name: Round 3 acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Round 3 acceptance suite
+        run: python3 tests/round3/run_acceptance.py

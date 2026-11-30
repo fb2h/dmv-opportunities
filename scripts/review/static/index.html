@@ -40,8 +40,9 @@ pre{background:#f6f8f9;padding:12px;border-radius:8px;overflow:auto;font-size:13
   <div class="card">
     <form id="publish" method="post" action="/publish">
       <input type="hidden" name="csrf" value="{{CSRF}}">
-      <label>Explicit test-catalog publish (separate from decision-saved)</label>
-      <p><button type="submit" class="secondary">Publish test catalog</button></p>
+      <label>Publish the approved catalog, or retry the last attempt</label>
+      <p>Saving a decision does not publish. A failed publish keeps the previous public file and the approvals.</p>
+      <p><button type="submit" class="secondary">Publish or retry</button></p>
     </form>
   </div>
   <div class="card">

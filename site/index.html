@@ -48,6 +48,7 @@ button,input,select{font:inherit;color:inherit}
 /* summary */
 .sum{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding-block:18px 6px;flex-wrap:wrap;color:var(--muted);font-size:15px}
 .sum b{color:var(--ink)}
+.refreshed{color:var(--muted);font-size:13px;margin-top:2px}
 .sum select{border:0;background:none;color:var(--accent);font-weight:600;cursor:pointer;padding:0}
 .reset{border:0;background:none;color:var(--muted);text-decoration:underline;cursor:pointer;padding:0;margin-left:10px}
 
@@ -134,7 +135,7 @@ footer p{margin:0 0 6px;max-width:80ch}
     <div class="f"><label>Field of interest</label><div class="chips" id="subjects"></div></div>
   </section>
 
-  <div class="sum"><div id="count">Loading…</div><div>Sort by <select id="sort"><option value="deadline">deadline</option><option value="distance">distance</option><option value="name">name</option></select><button class="reset" id="reset">Reset</button></div></div>
+  <div class="sum"><div><div id="count">Loading…</div><div id="refreshed" class="refreshed"></div></div><div>Sort by <select id="sort"><option value="deadline">deadline</option><option value="distance">distance</option><option value="name">name</option></select><button class="reset" id="reset">Reset</button></div></div>
 
   <main id="results"></main>
 
@@ -163,8 +164,16 @@ let CATALOG=null, ZIPS=null;
 const $=s=>document.querySelector(s);
 const state={zip:"",radius:"30",mode:"",grade:"",season:"",pay:"",subjects:new Set(),sort:"deadline"};
 
+function refreshedLabel(iso){
+  if(!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return "";
+  const months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const [y,m,d]=iso.slice(0,10).split("-").map(Number);
+  if(!m || !d) return "";
+  return "Directory refreshed: "+months[m-1]+" "+d+", "+y;
+}
 Promise.all([fetch("data/catalog.json").then(r=>r.json()),fetch("data/zips.json").then(r=>r.json())]).then(([c,z])=>{
   CATALOG=c; ZIPS=z; $("#release").textContent=c.release_id.replace("release-","")+" · "+c.program_count+" programs";
+  const refreshed=$("#refreshed"); if(refreshed) refreshed.textContent=refreshedLabel(c.refreshed_on);
   buildSubjects(); bind(); restore(); render();
 }).catch(e=>{$("#results").innerHTML='<div class="empty">Could not load data. '+e+'</div>';});
 

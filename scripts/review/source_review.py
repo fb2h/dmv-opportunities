@@ -445,6 +445,198 @@ def _new_id(program_id, cycle_label):
     return f"{program_id}--{slug}"[:80]
 
 
+CORRECTION_HEADERS = [
+    "candidate_id",
+    "program_name",
+    "cycle_label",
+    "current_deadline",
+    "current_grades",
+    "current_pay",
+    "current_fee",
+    "current_city",
+    "current_state",
+    "current_mode",
+    "current_summary",
+    "current_official_url",
+    "candidate_fingerprint",
+    "deadline",
+    "activity_start",
+    "activity_end",
+    "grades",
+    "pay",
+    "fee",
+    "location",
+    "state",
+    "mode",
+    "summary",
+    "official_url",
+]
+CLEAR_WORDS = {"unknown", "remove", "removed", "clear"}
+
+CORRECTION_FIELDS = {
+    "deadline", "activity_start", "activity_end", "grades", "pay", "fee",
+    "location", "state", "mode", "summary", "official_url",
+}
+
+
+def _current_bits(program, offering):
+    locs = (offering or {}).get("loc") or [{}]
+    loc = locs[0] if locs else {}
+    deadlines = ((offering or {}).get("app") or {}).get("deadlines") or []
+    grades = ((offering or {}).get("grades") or {}).get("values") or []
+    return {
+        "program_name": (program or {}).get("name") or "",
+        "cycle_label": (offering or {}).get("cycle_label") or "",
+        "current_deadline": (deadlines[0].get("date") if deadlines else "") or "",
+        "current_grades": ", ".join(grades),
+        "current_pay": ((offering or {}).get("comp") or {}).get("raw") or ((offering or {}).get("comp") or {}).get("status") or "",
+        "current_fee": ((offering or {}).get("fee") or {}).get("raw") or ((offering or {}).get("fee") or {}).get("status") or "",
+        "current_city": loc.get("city") or "",
+        "current_state": loc.get("state") or "",
+        "current_mode": (offering or {}).get("mode") or "",
+        "current_summary": (offering or {}).get("summary") or "",
+        "current_official_url": (program or {}).get("program_url") or "",
+    }
+
+
+def correction_rows(store):
+    """Blank correction inputs beside the current values. Filling them is not approval."""
+    rows = []
+    for cand in store.get("candidates", {}).values():
+        if cand.get("status") not in ("pending", "held"):
+            continue
+        record = _proposed_record(store, cand) or {}
+        bits = _current_bits(record.get("program"), record.get("offering"))
+        row = {
+            "candidate_id": cand["candidate_id"],
+            "candidate_fingerprint": cand.get("material_facts_fingerprint") or "",
+            "deadline": "",
+            "activity_start": "",
+            "activity_end": "",
+            "grades": "",
+            "pay": "",
+            "fee": "",
+            "location": "",
+            "state": "",
+            "mode": "",
+            "summary": "",
+            "official_url": "",
+        }
+        row.update(bits)
+        rows.append(row)
+    return rows
+
+
+def apply_correction_rows(store, records, now):
+    """A filled correction creates one new candidate. It does not approve anything."""
+    results = []
+    corrected = set()
+    for idx, rec in enumerate(records, start=2):
+        cid = (rec.get("candidate_id") or "").strip()
+        if not cid or not any((rec.get(field) or "").strip() for field in CORRECTION_FIELDS):
+            continue
+        cand = (store.get("candidates") or {}).get(cid)
+        if not cand:
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "unknown candidate_id"})
+            continue
+        if cand.get("status") not in ("pending", "held"):
+            results.append({"row": idx, "candidate_id": cid, "status": "stale", "reason": f"candidate is {cand.get('status')}, not outstanding"})
+            continue
+        exported = (rec.get("candidate_fingerprint") or "").strip()
+        if not exported or exported != (cand.get("material_facts_fingerprint") or ""):
+            results.append({
+                "row": idx,
+                "candidate_id": cid,
+                "status": "stale",
+                "reason": "stale correction row: this candidate changed after the workbook was downloaded. No revised candidate was created.",
+            })
+            continue
+        clears = []
+        usable = dict(rec)
+        for key in CORRECTION_FIELDS:
+            value = (rec.get(key) or "").strip()
+            if value.lower() in CLEAR_WORDS:
+                clears.append(key)
+                usable[key] = ""
+        try:
+            fields = _fields(usable)
+        except ValueError as exc:
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": str(exc)})
+            continue
+        official = (rec.get("official_url") or "").strip()
+        if official and official.lower() not in CLEAR_WORDS and not official.startswith("http"):
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "official_url must start with http"})
+            continue
+        if not fields and not clears:
+            continue
+        proposed = _proposed_record(store, cand)
+        if not proposed:
+            results.append({"row": idx, "candidate_id": cid, "status": "error", "reason": "proposed revision missing"})
+            continue
+        program = deepcopy(proposed["program"])
+        offering = _update_offering(proposed["offering"], fields)
+        _apply_clears(program, offering, clears)
+        if official and official.lower() not in CLEAR_WORDS:
+            program["program_url"] = official
+        outcome = "material_change" if cand["offering_id"] in store.get("approved", {}) else "new_assignment"
+        observation = {
+            "observation_id": f"obs-correct-{cid}",
+            "program_id": cand["program_id"],
+            "offering_id": cand["offering_id"],
+            "source_id": "operator-correction",
+            "observed_at": now,
+            "outcome": outcome,
+            "source_authority": "unknown",
+            "extracted_text": fields.get("summary") or offering.get("summary") or "",
+            "official_links": [official or program.get("program_url") or ""],
+            "excerpts": [fields.get("summary") or "Operator corrected stored facts."],
+        }
+        staged = stage_observation(store, observation, program, offering, now=now)
+        if not staged.get("candidate_id"):
+            results.append({"row": idx, "candidate_id": cid, "status": "no_change", "reason": staged.get("reason") or "correction matches the stored revision"})
+            continue
+        corrected.add(cid)
+        results.append({
+            "row": idx,
+            "candidate_id": cid,
+            "status": "candidate_created",
+            "new_candidate_id": staged["candidate_id"],
+            "reason": "corrected candidate created; it is not approved until that new row is approved",
+        })
+    return results, corrected
+
+
+def _apply_clears(program, offering, clears):
+    for key in clears:
+        if key == "deadline":
+            app = offering.setdefault("app", {})
+            app["deadlines"] = []
+        elif key in ("activity_start", "activity_end"):
+            sched = offering.setdefault("sched", {})
+            sched.pop("start" if key == "activity_start" else "end", None)
+        elif key == "grades":
+            offering.pop("grades", None)
+        elif key == "pay":
+            offering["comp"] = {"status": "unknown"}
+        elif key == "fee":
+            offering["fee"] = {"status": "unknown"}
+        elif key in ("location", "state"):
+            offering.pop("loc", None)
+        elif key == "mode":
+            offering["mode"] = "unknown"
+        elif key == "summary":
+            offering["summary"] = ""
+        elif key == "official_url":
+            program["program_url"] = ""
+
+
+def _proposed_record(store, cand):
+    for rev in store.get("revisions") or []:
+        if rev.get("revision_id") == cand.get("proposed_revision_id"):
+            return rev.get("record")
+    return None
+
+
 def mark_source_review_approved(store, candidate_id, now):
     for item in store.get("source_reviews") or []:
         if item.get("candidate_id") == candidate_id and item.get("status") != "resolved":
