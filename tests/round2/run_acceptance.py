@@ -663,12 +663,15 @@ class Runner:
         if hashlib.sha256(CATALOG.read_bytes()).hexdigest() != CATALOG_SHA:
             problems.append("catalog hash changed")
         head = (ROOT / "CONTRACT.md").read_text(encoding="utf-8").splitlines()[:8]
-        if not any("Contract version: 2.4.2" in line for line in head):
-            problems.append("contract version changed")
+        if not any("Contract version: 2.5.0" in line for line in head):
+            problems.append("unexpected canonical contract version")
+        from review import CONTRACT_VERSION, PUBLICATION_POLICY_VERSION
+        if (CONTRACT_VERSION, PUBLICATION_POLICY_VERSION) != ("2.4.2", "2.4.2"):
+            problems.append("backend review or publication policy version changed")
         site = "\n".join(line for line in (ROOT / ".github/workflows/site.yml").read_text(encoding="utf-8").splitlines() if not line.strip().startswith("#"))
         if re.search(r"(?m)^\s*schedule\s*:", site) or re.search(r"(?m)^\s*push\s*:", site) or "deploy-pages" in site:
             problems.append("production workflow changed")
-        self.check("MVP-FREEZE", "Catalog, contract 2.4.2, and schedules are unchanged", not problems, "; ".join(problems))
+        self.check("MVP-FREEZE", "Catalog, backend policy 2.4.2, and schedules remain frozen under contract 2.5.0", not problems, "; ".join(problems))
 
     def _changed_river(self, name):
         store = seed_store()

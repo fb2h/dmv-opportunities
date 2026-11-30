@@ -2,7 +2,7 @@
 
 The monitor answers one question: for an opportunity we already know about, what changed on its official source since the last check, and does a person need to review that change?
 
-It does **not** publish the directory, approve a revision, or remove a listing. An approved 2026–2027 revision stays as it is until someone approves an exact replacement through the Round 1 workbook. Contract 2.4.2 is unchanged. This file is the operating note for the monitor.
+It does **not** publish the directory, approve a revision, or remove a listing. An approved 2026–2027 revision stays as it is until someone approves an exact replacement through the Round 1 workbook. The backend monitoring rules from Contract 2.4.2 remain unchanged by the 2.5.0 frontend amendment. This file is the operating note for the monitor.
 
 Production stays frozen. There is no schedule, no Pages deploy, and no live monitoring in CI.
 
@@ -47,7 +47,7 @@ The regex extractor under `scripts/monitor/extract.py` is not part of this path.
 
 ## Operator workbook
 
-`export` writes two sheets. **Source changes** is the queue. Ryan fills Action and only the facts the page supports:
+`export` writes two sheets. **Source changes** is the queue. The owner fills Action and only the facts the page supports:
 
 - No material change
 - Update existing opportunity
@@ -57,7 +57,7 @@ The regex extractor under `scripts/monitor/extract.py` is not part of this path.
 
 An update or a new cycle creates a Round 1 candidate. It is not approved yet. **Review** shows the old material facts beside the proposed ones, including mode, location, dates, grades, pay, and fee. Approve on that sheet is the only approval. Empty Action and empty Decision do nothing.
 
-A resolved row stays resolved until the normalized text changes. While a row is still open, a later change keeps the earlier unresolved lines in that same diff and makes the downloaded row stale. A pending candidate from the older text cannot be approved after that. A new cycle does not rewrite the historical offering, and it does not require the historical offering to be approved first. Fields Ryan leaves blank stay as they were on an update, and stay unknown on a new cycle. A new city and state replace the old location. The old street, ZIP, and coordinates are cleared and are not used for distance.
+A resolved row stays resolved until the normalized text changes. While a row is still open, a later change keeps the earlier unresolved lines in that same diff and makes the downloaded row stale. A pending candidate from the older text cannot be approved after that. A new cycle does not rewrite the historical offering, and it does not require the historical offering to be approved first. Fields the owner leaves blank stay as they were on an update, and stay unknown on a new cycle. A new city and state replace the old location. The old street, ZIP, and coordinates are cleared and are not used for distance.
 
 ## Where state lives
 

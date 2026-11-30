@@ -46,7 +46,7 @@ Decision-saved (import) is not site-published (publish).
 
 `fetch_failed`, `missing_page`, and `cancellation_report` are observations only. A first-party cancellation candidate requires `outcome=first_party_cancellation`, `source_authority=first_party`, at least one non-empty official link, and at least one non-empty excerpt. `source_authority=first_party` alone is not enough. Approval still sets `lifecycle_status=cancelled` and does not drop 2026-2027 membership.
 
-The monitor does not invent facts. It adds rows to the **Source changes** sheet of this same workbook. Ryan chooses an action there and types only the facts he can support. That creates a candidate on the **Review** sheet. Approve on that sheet is still the only approval. See `scripts/monitor/README.md`.
+The monitor does not invent facts. It adds rows to the **Source changes** sheet of this same workbook. The owner chooses an action there and types only the facts he can support. That creates a candidate on the **Review** sheet. Approve on that sheet is still the only approval. See `scripts/monitor/README.md`.
 
 ## Acceptance tests
 
